@@ -1,0 +1,16 @@
+.claude/
+docs/
+.idea/
+.venv/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime data: database, logs, backups (never commit real food bank data)
+data/
+
+# PyInstaller output (guide 10)
+build/
+dist/
