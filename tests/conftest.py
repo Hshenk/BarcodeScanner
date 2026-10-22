@@ -1,3 +1,10 @@
+import os
+
+# Draw Qt windows in memory instead of on screen while testing. This must be set
+# before the QApplication is created; setdefault lets you override it from the
+# command line (e.g. $env:QT_QPA_PLATFORM = "windows") to watch a test run.
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 import pytest
 
 from foodbank import db, paths
@@ -17,3 +24,12 @@ def db_conn(data_dir):
 	conn = db.open_database()
 	yield conn
 	conn.close()
+
+
+@pytest.fixture(scope="session")
+def qapp():
+	"""The single QApplication that every Qt test needs (Qt allows only one per process)."""
+	from PySide6.QtWidgets import QApplication
+
+	app = QApplication.instance() or QApplication([])
+	yield app

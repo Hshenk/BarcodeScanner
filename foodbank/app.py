@@ -39,7 +39,7 @@ def main() -> int:
 	log.info("Database ready (schema version %d)", db.get_schema_version(conn))
 
 	window = MainWindow(conn)
-	window.show()
+	window.showMaximized()
 
 	exit_code = app.exec()
 	conn.close()
