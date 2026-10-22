@@ -54,7 +54,7 @@ MIGRATIONS: list[list[str]] = [
 			CHECK (
 				   (reason = 'donation'                   AND quantity > 0)
 				OR (reason IN ('distributed', 'discarded') AND quantity < 0)
-				OR (reason = 'adjustment'                 AND quantity <> 0)
+				OR (reason IN ('adjustment', 'misc')      AND quantity <> 0)
 			)
 		)
 		""",

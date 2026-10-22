@@ -115,6 +115,9 @@ def test_blank_category_name_is_rejected(db_conn):
 		("adjustment", 2, True),
 		("adjustment", -2, True),
 		("adjustment", 0, False),
+		("misc", 4, True),
+		("misc", -4, True),
+		("misc", 0, False),
 		("stolen by raccoons", -1, False),
 	],
 )
