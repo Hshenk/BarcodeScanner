@@ -4,9 +4,9 @@ import logging
 import sys
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
-from foodbank import APP_NAME, __version__, paths
+from foodbank import APP_NAME, __version__, db, paths
 from foodbank.logging_setup import setup_logging
 from foodbank.ui.main_window import MainWindow
 
@@ -23,7 +23,6 @@ def main() -> int:
 	app.setApplicationVersion(__version__)
 
 	app.setStyle("Fusion")
-
 	if hasattr(app.styleHints(), "setColorScheme"):
 		app.styleHints().setColorScheme(Qt.ColorScheme.Light)
 
@@ -31,9 +30,18 @@ def main() -> int:
 	font.setPointSize(BASE_FONT_POINT_SIZE)
 	app.setFont(font)
 
-	window = MainWindow()
+	try:
+		conn = db.open_database()
+	except db.DatabaseTooNewError as error:
+		log.error("%s", error)
+		QMessageBox.critical(None, APP_NAME, str(error))
+		return 1
+	log.info("Database ready (schema version %d)", db.get_schema_version(conn))
+
+	window = MainWindow(conn)
 	window.show()
 
 	exit_code = app.exec()
+	conn.close()
 	log.info("Exiting with code %s", exit_code)
 	return exit_code
