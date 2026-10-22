@@ -1,0 +1,403 @@
+"""Inventory rules: categories, products, stock movements and stock levels.
+
+This is the layer the UI calls. It never imports Qt, so all of it can be tested
+with plain pytest. When a request breaks an inventory rule, functions raise
+InventoryError with a message that can be shown to the user as-is.
+"""
+
+import sqlite3
+from dataclasses import dataclass
+from enum import StrEnum
+
+from foodbank import barcodes, db
+from foodbank.db import atomic
+
+MAX_NAME_LENGTH = 100
+MAX_NOTE_LENGTH = 500
+
+
+class InventoryError(Exception):
+	"""A request that breaks an inventory rule. The message is written for the user."""
+
+
+class Reason(StrEnum):
+	DONATION = "donation"
+	DISTRIBUTED = "distributed"
+	DISCARDED = "discarded"
+	ADJUSTMENT = "adjustment"
+	MISC = "misc"
+
+
+ADD_REASONS = (Reason.DONATION, Reason.MISC)
+REMOVE_REASONS = (Reason.DISTRIBUTED, Reason.DISCARDED, Reason.MISC)
+
+
+# --- Data returned to callers -------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Category:
+	id: int
+	name: str
+	low_stock_threshold: int
+	archived: bool
+	created_at: str
+
+	@classmethod
+	def from_row(cls, row: sqlite3.Row) -> "Category":
+		return cls(
+			id=row["id"],
+			name=row["name"],
+			low_stock_threshold=row["low_stock_threshold"],
+			archived=bool(row["archived"]),
+			created_at=row["created_at"],
+		)
+
+
+@dataclass(frozen=True)
+class Product:
+	id: int
+	barcode: str
+	name: str
+	category_id: int
+	units_per_scan: int
+	is_custom: bool
+	created_at: str
+
+	@classmethod
+	def from_row(cls, row: sqlite3.Row) -> "Product":
+		return cls(
+			id=row["id"],
+			barcode=row["barcode"],
+			name=row["name"],
+			category_id=row["category_id"],
+			units_per_scan=row["units_per_scan"],
+			is_custom=bool(row["is_custom"]),
+			created_at=row["created_at"],
+		)
+
+
+@dataclass(frozen=True)
+class Transaction:
+	id: int
+	timestamp: str
+	category_id: int
+	category_name: str
+	product_id: int | None
+	product_name: str | None
+	quantity: int
+	reason: Reason
+	note: str | None
+	voided: bool
+
+	@classmethod
+	def from_row(cls, row: sqlite3.Row) -> "Transaction":
+		return cls(
+			id=row["id"],
+			timestamp=row["timestamp"],
+			category_id=row["category_id"],
+			category_name=row["category_name"],
+			product_id=row["product_id"],
+			product_name=row["product_name"],
+			quantity=row["quantity"],
+			reason=Reason(row["reason"]),
+			note=row["note"],
+			voided=bool(row["voided"]),
+		)
+
+
+@dataclass(frozen=True)
+class StockLevel:
+	category_id: int
+	name: str
+	low_stock_threshold: int
+	quantity: int
+
+	@property
+	def is_low(self) -> bool:
+		"""At or below the warning level. A threshold of 0 means "never warn"."""
+		return self.low_stock_threshold > 0 and self.quantity <= self.low_stock_threshold
+
+
+# Transactions are always read with their category and product names attached.
+_TRANSACTION_SELECT = """
+	SELECT t.id, t.timestamp, t.category_id, c.name AS category_name,
+		t.product_id, p.name AS product_name,
+		t.quantity, t.reason, t.note, t.voided
+	FROM transactions t
+	JOIN categories c ON c.id = t.category_id
+	LEFT JOIN products p ON p.id = t.product_id
+"""
+
+
+# --- Input cleanup --------------------------------------------------------------
+
+
+def _clean_name(name: str, what: str) -> str:
+	"""Trim and collapse whitespace ("  Canned   corn " -> "Canned corn"), then validate."""
+	cleaned = " ".join(name.split())
+	if not cleaned:
+		raise InventoryError(f"Please enter a {what} name.")
+	if len(cleaned) > MAX_NAME_LENGTH:
+		raise InventoryError(f"That {what} name is too long (the limit is {MAX_NAME_LENGTH} characters).")
+	return cleaned
+
+
+def _clean_note(note: str | None) -> str | None:
+	"""Blank notes become None, so "no note" is always stored the same way."""
+	if note is None or not note.strip():
+		return None
+	note = note.strip()
+	if len(note) > MAX_NOTE_LENGTH:
+		raise InventoryError(f"That note is too long (the limit is {MAX_NOTE_LENGTH} characters).")
+	return note
+
+
+def _normalize_barcode(barcode: str) -> str:
+	try:
+		return barcodes.normalize(barcode)
+	except barcodes.InvalidBarcodeError as error:
+		raise InventoryError(str(error)) from error
+
+
+def _to_reason(reason: Reason | str) -> Reason:
+	try:
+		return Reason(reason)
+	except ValueError:
+		raise InventoryError(f'"{reason}" isn\'t a recognized reason.') from None
+
+
+# --- Categories -------------------------------------------------------------------
+
+
+def create_category(conn: sqlite3.Connection, name: str, low_stock_threshold: int = 0) -> Category:
+	name = _clean_name(name, "category")
+	if low_stock_threshold < 0:
+		raise InventoryError("The low-stock level can't be negative.")
+	if find_category_by_name(conn, name) is not None:
+		raise InventoryError(f'A category named "{name}" already exists.')
+
+	with atomic(conn):
+		cursor = conn.execute(
+			"INSERT INTO categories (name, low_stock_threshold, created_at) VALUES (?, ?, ?)",
+			(name, low_stock_threshold, db.now()),
+		)
+	return get_category(conn, cursor.lastrowid)
+
+
+def get_category(conn: sqlite3.Connection, category_id: int) -> Category:
+	row = conn.execute("SELECT * FROM categories WHERE id = ?", (category_id,)).fetchone()
+	if row is None:
+		raise InventoryError(f"Category #{category_id} doesn't exist.")
+	return Category.from_row(row)
+
+
+def find_category_by_name(conn: sqlite3.Connection, name: str) -> Category | None:
+	"""Case-insensitive, because the name column is COLLATE NOCASE."""
+	cleaned = " ".join(name.split())
+	row = conn.execute("SELECT * FROM categories WHERE name = ?", (cleaned,)).fetchone()
+	return Category.from_row(row) if row else None
+
+
+def list_categories(conn: sqlite3.Connection, include_archived: bool = False) -> list[Category]:
+	rows = conn.execute(
+		"SELECT * FROM categories WHERE archived = 0 OR ? ORDER BY name",
+		(include_archived,),
+	)
+	return [Category.from_row(row) for row in rows]
+
+
+# --- Products ---------------------------------------------------------------------
+
+
+def create_product(
+	conn: sqlite3.Connection,
+	barcode: str,
+	name: str,
+	category_id: int,
+	units_per_scan: int = 1,
+	is_custom: bool = False,
+) -> Product:
+	code = _normalize_barcode(barcode)
+	name = _clean_name(name, "product")
+	if units_per_scan < 1:
+		raise InventoryError("Items per scan must be at least 1.")
+	category = get_category(conn, category_id)
+	if category.archived:
+		raise InventoryError(
+			f'The category "{category.name}" is archived. Restore it first, or choose another category.'
+		)
+	if find_product_by_barcode(conn, code) is not None:
+		raise InventoryError(f"Barcode {code} is already registered to another item.")
+
+	with atomic(conn):
+		cursor = conn.execute(
+			"INSERT INTO products (barcode, name, category_id, units_per_scan, is_custom, created_at) "
+			"VALUES (?, ?, ?, ?, ?, ?)",
+			(code, name, category_id, units_per_scan, is_custom, db.now()),
+		)
+	return get_product(conn, cursor.lastrowid)
+
+
+def get_product(conn: sqlite3.Connection, product_id: int) -> Product:
+	row = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+	if row is None:
+		raise InventoryError(f"Item #{product_id} doesn't exist.")
+	return Product.from_row(row)
+
+
+def find_product_by_barcode(conn: sqlite3.Connection, barcode: str) -> Product | None:
+	"""Look up a scanned barcode. Returns None if it hasn't been registered yet."""
+	code = _normalize_barcode(barcode)
+	row = conn.execute("SELECT * FROM products WHERE barcode = ?", (code,)).fetchone()
+	return Product.from_row(row) if row else None
+
+
+# --- Stock movements --------------------------------------------------------------
+
+
+def add_stock(
+	conn: sqlite3.Connection,
+	product_id: int,
+	count: int = 1,
+	reason: Reason | str = Reason.DONATION,
+	note: str | None = None,
+) -> Transaction:
+	"""Record `count` scans of a product coming in."""
+	reason = _to_reason(reason)
+	if reason not in ADD_REASONS:
+		raise InventoryError(f'"{reason}" can\'t be used when adding items.')
+	return _record_product_movement(conn, product_id, count, +1, reason, note)
+
+
+def remove_stock(
+	conn: sqlite3.Connection,
+	product_id: int,
+	count: int = 1,
+	reason: Reason | str = Reason.DISTRIBUTED,
+	note: str | None = None,
+) -> Transaction:
+	"""Record `count` scans of a product going out. Stock is allowed to go negative."""
+	reason = _to_reason(reason)
+	if reason not in REMOVE_REASONS:
+		raise InventoryError(f'"{reason}" can\'t be used when removing items.')
+	return _record_product_movement(conn, product_id, count, -1, reason, note)
+
+
+def _record_product_movement(
+	conn: sqlite3.Connection,
+	product_id: int,
+	count: int,
+	sign: int,
+	reason: Reason,
+	note: str | None,
+) -> Transaction:
+	if count < 1:
+		raise InventoryError("The amount must be at least 1.")
+	note = _clean_note(note)
+	if reason == Reason.MISC and note is None:
+		raise InventoryError('Please add a short note explaining this "misc" entry.')
+	product = get_product(conn, product_id)
+
+	quantity = sign * count * product.units_per_scan
+	return _insert_transaction(conn, product.category_id, product.id, quantity, reason, note)
+
+
+def adjust_to_count(
+	conn: sqlite3.Connection,
+	category_id: int,
+	actual_count: int,
+	note: str | None = None,
+) -> Transaction | None:
+	"""Set a category's stock to what's really on the shelf.
+
+	Records the difference as an adjustment. Returns None if the count was already right.
+	"""
+	if actual_count < 0:
+		raise InventoryError("A shelf count can't be negative.")
+	get_category(conn, category_id)  # raises if it doesn't exist
+	note = _clean_note(note)
+
+	# Read the current stock and write the correction in one transaction, so the
+	# difference is calculated from exactly the stock it's correcting.
+	with atomic(conn):
+		difference = actual_count - get_stock(conn, category_id)
+		if difference == 0:
+			return None
+		return _insert_transaction(conn, category_id, None, difference, Reason.ADJUSTMENT, note)
+
+
+def _insert_transaction(
+	conn: sqlite3.Connection,
+	category_id: int,
+	product_id: int | None,
+	quantity: int,
+	reason: Reason,
+	note: str | None,
+) -> Transaction:
+	with atomic(conn):
+		cursor = conn.execute(
+			"INSERT INTO transactions (timestamp, category_id, product_id, quantity, reason, note) "
+			"VALUES (?, ?, ?, ?, ?, ?)",
+			(db.now(), category_id, product_id, quantity, reason.value, note),
+		)
+	return get_transaction(conn, cursor.lastrowid)
+
+
+def void_transaction(conn: sqlite3.Connection, transaction_id: int) -> Transaction:
+	"""Undo an entry. It stays in the history, marked as voided, but no longer counts."""
+	transaction = get_transaction(conn, transaction_id)
+	if transaction.voided:
+		raise InventoryError("That entry has already been undone.")
+	with atomic(conn):
+		conn.execute("UPDATE transactions SET voided = 1 WHERE id = ?", (transaction_id,))
+	return get_transaction(conn, transaction_id)
+
+
+def get_transaction(conn: sqlite3.Connection, transaction_id: int) -> Transaction:
+	row = conn.execute(_TRANSACTION_SELECT + " WHERE t.id = ?", (transaction_id,)).fetchone()
+	if row is None:
+		raise InventoryError(f"Entry #{transaction_id} doesn't exist.")
+	return Transaction.from_row(row)
+
+
+def list_recent_transactions(conn: sqlite3.Connection, limit: int = 20) -> list[Transaction]:
+	"""Newest first, including voided entries (the UI shows those crossed out)."""
+	rows = conn.execute(_TRANSACTION_SELECT + " ORDER BY t.id DESC LIMIT ?", (limit,))
+	return [Transaction.from_row(row) for row in rows]
+
+
+# --- Stock levels -----------------------------------------------------------------
+
+
+def get_stock(conn: sqlite3.Connection, category_id: int) -> int:
+	row = conn.execute(
+		"SELECT COALESCE(SUM(quantity), 0) FROM transactions WHERE category_id = ? AND voided = 0",
+		(category_id,),
+	).fetchone()
+	return row[0]
+
+
+def list_stock_levels(conn: sqlite3.Connection, include_archived: bool = False) -> list[StockLevel]:
+	"""Every category with its current stock, alphabetically. Categories with no stock show 0."""
+	rows = conn.execute(
+		"""
+		SELECT c.id AS category_id, c.name, c.low_stock_threshold,
+			COALESCE(SUM(t.quantity), 0) AS quantity
+		FROM categories c
+		LEFT JOIN transactions t ON t.category_id = c.id AND t.voided = 0
+		WHERE c.archived = 0 OR ?
+		GROUP BY c.id
+		ORDER BY c.name
+		""",
+		(include_archived,),
+	)
+	return [
+		StockLevel(
+			category_id=row["category_id"],
+			name=row["name"],
+			low_stock_threshold=row["low_stock_threshold"],
+			quantity=row["quantity"],
+		)
+		for row in rows
+	]

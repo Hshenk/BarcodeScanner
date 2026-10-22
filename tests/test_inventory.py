@@ -1,0 +1,436 @@
+import pytest
+
+from foodbank import inventory as inv
+from foodbank.inventory import InventoryError, Reason
+
+CAN_BARCODE = "036000291452"        # UPC-A
+CASE_BARCODE = "10036000291459"     # GTIN-14 case of 24
+OTHER_BARCODE = "4006381333931"     # EAN-13
+
+
+@pytest.fixture
+def corn(db_conn):
+	return inv.create_category(db_conn, "Canned corn", low_stock_threshold=30)
+
+
+@pytest.fixture
+def can(db_conn, corn):
+	return inv.create_product(db_conn, CAN_BARCODE, "Corn 15oz", corn.id)
+
+
+@pytest.fixture
+def case(db_conn, corn):
+	return inv.create_product(db_conn, CASE_BARCODE, "Corn 15oz (case)", corn.id, units_per_scan=24)
+
+
+def archive(conn, category_id):
+	"""Guide 06 adds a real archive function; until then, do it directly."""
+	conn.execute("UPDATE categories SET archived = 1 WHERE id = ?", (category_id,))
+
+
+# --- categories
+
+
+def test_create_and_get_category(db_conn):
+	created = inv.create_category(db_conn, "Peanut butter", low_stock_threshold=10)
+	fetched = inv.get_category(db_conn, created.id)
+	assert fetched == created
+	assert fetched.name == "Peanut butter"
+	assert fetched.low_stock_threshold == 10
+	assert fetched.archived is False
+
+
+def test_category_name_whitespace_is_cleaned_but_case_kept(db_conn):
+	category = inv.create_category(db_conn, "  canned   Corn ")
+	assert category.name == "canned Corn"
+
+
+def test_duplicate_category_name_is_rejected_ignoring_case_and_spacing(db_conn, corn):
+	with pytest.raises(InventoryError, match="already exists"):
+		inv.create_category(db_conn, "  CANNED   corn")
+
+
+@pytest.mark.parametrize("name", ["", "   ", "\t\n"])
+def test_blank_category_name_is_rejected(db_conn, name):
+	with pytest.raises(InventoryError, match="enter a category name"):
+		inv.create_category(db_conn, name)
+
+
+def test_category_name_length_limit(db_conn):
+	inv.create_category(db_conn, "x" * inv.MAX_NAME_LENGTH)
+	with pytest.raises(InventoryError, match="too long"):
+		inv.create_category(db_conn, "y" * (inv.MAX_NAME_LENGTH + 1))
+
+
+def test_negative_threshold_is_rejected(db_conn):
+	with pytest.raises(InventoryError, match="negative"):
+		inv.create_category(db_conn, "Rice", low_stock_threshold=-1)
+
+
+def test_get_missing_category_raises(db_conn):
+	with pytest.raises(InventoryError, match="doesn't exist"):
+		inv.get_category(db_conn, 999)
+
+
+def test_find_category_by_name(db_conn, corn):
+	assert inv.find_category_by_name(db_conn, "canned CORN") == corn
+	assert inv.find_category_by_name(db_conn, " Canned  corn ") == corn
+	assert inv.find_category_by_name(db_conn, "Beans") is None
+
+
+def test_list_categories_is_alphabetical_ignoring_case(db_conn):
+	for name in ["rice", "Beans", "apples", "Pasta"]:
+		inv.create_category(db_conn, name)
+	assert [c.name for c in inv.list_categories(db_conn)] == ["apples", "Beans", "Pasta", "rice"]
+
+
+def test_list_categories_hides_archived_unless_asked(db_conn, corn):
+	beans = inv.create_category(db_conn, "Beans")
+	archive(db_conn, beans.id)
+	assert [c.name for c in inv.list_categories(db_conn)] == ["Canned corn"]
+	assert [c.name for c in inv.list_categories(db_conn, include_archived=True)] == ["Beans", "Canned corn"]
+	assert inv.get_category(db_conn, beans.id).archived is True
+
+
+# --- products
+
+
+def test_create_product_stores_normalized_barcode(db_conn, corn):
+	product = inv.create_product(db_conn, f"  {CAN_BARCODE}\r\n", "  Corn   15oz ", corn.id)
+	assert product.barcode == "0" + CAN_BARCODE
+	assert product.name == "Corn 15oz"
+	assert product.category_id == corn.id
+	assert product.units_per_scan == 1
+	assert product.is_custom is False
+	assert inv.get_product(db_conn, product.id) == product
+
+
+def test_find_product_by_either_barcode_form(db_conn, can):
+	assert inv.find_product_by_barcode(db_conn, CAN_BARCODE) == can
+	assert inv.find_product_by_barcode(db_conn, "0" + CAN_BARCODE) == can
+
+
+def test_find_unknown_product_returns_none(db_conn, can):
+	assert inv.find_product_by_barcode(db_conn, OTHER_BARCODE) is None
+
+
+def test_find_product_with_invalid_barcode_raises_inventory_error(db_conn):
+	with pytest.raises(InventoryError, match="typo"):
+		inv.find_product_by_barcode(db_conn, "036000291453")
+
+
+def test_duplicate_barcode_is_rejected_even_in_other_form(db_conn, corn, can):
+	with pytest.raises(InventoryError, match="already registered"):
+		inv.create_product(db_conn, "0" + CAN_BARCODE, "Another corn", corn.id)
+
+
+def test_create_product_with_invalid_barcode_raises_inventory_error(db_conn, corn):
+	with pytest.raises(InventoryError, match="too short"):
+		inv.create_product(db_conn, "123", "Corn", corn.id)
+
+
+def test_create_product_with_blank_name_is_rejected(db_conn, corn):
+	with pytest.raises(InventoryError, match="enter a product name"):
+		inv.create_product(db_conn, CAN_BARCODE, "  ", corn.id)
+
+
+def test_units_per_scan_must_be_positive(db_conn, corn):
+	with pytest.raises(InventoryError, match="at least 1"):
+		inv.create_product(db_conn, CASE_BARCODE, "Case", corn.id, units_per_scan=0)
+
+
+def test_create_product_in_missing_category_is_rejected(db_conn):
+	with pytest.raises(InventoryError, match="doesn't exist"):
+		inv.create_product(db_conn, CAN_BARCODE, "Corn", 999)
+
+
+def test_create_product_in_archived_category_is_rejected(db_conn, corn):
+	archive(db_conn, corn.id)
+	with pytest.raises(InventoryError, match="archived"):
+		inv.create_product(db_conn, CAN_BARCODE, "Corn", corn.id)
+
+
+def test_custom_product_flag(db_conn, corn):
+	product = inv.create_product(db_conn, "fb00001", "Fresh apples", corn.id, is_custom=True)
+	assert product.barcode == "FB00001"
+	assert product.is_custom is True
+
+
+def test_get_missing_product_raises(db_conn):
+	with pytest.raises(InventoryError, match="doesn't exist"):
+		inv.get_product(db_conn, 999)
+
+
+# --- adding and removing stock
+
+
+def test_add_stock_defaults_to_one_donation(db_conn, corn, can):
+	t = inv.add_stock(db_conn, can.id)
+	assert t.quantity == 1
+	assert t.reason == Reason.DONATION
+	assert t.category_id == corn.id
+	assert t.category_name == "Canned corn"
+	assert t.product_id == can.id
+	assert t.product_name == "Corn 15oz"
+	assert t.note is None
+	assert t.voided is False
+	assert inv.get_stock(db_conn, corn.id) == 1
+
+
+def test_add_stock_count_multiplies(db_conn, corn, can):
+	assert inv.add_stock(db_conn, can.id, count=12).quantity == 12
+	assert inv.get_stock(db_conn, corn.id) == 12
+
+
+def test_case_product_multiplies_by_units_per_scan(db_conn, corn, case):
+	assert inv.add_stock(db_conn, case.id, count=3).quantity == 72
+	assert inv.get_stock(db_conn, corn.id) == 72
+
+
+def test_remove_stock_records_negative_quantity(db_conn, corn, can):
+	inv.add_stock(db_conn, can.id, count=10)
+	t = inv.remove_stock(db_conn, can.id, count=4)
+	assert t.quantity == -4
+	assert t.reason == Reason.DISTRIBUTED
+	assert inv.get_stock(db_conn, corn.id) == 6
+
+
+def test_remove_case_multiplies_by_units_per_scan(db_conn, corn, can, case):
+	inv.add_stock(db_conn, can.id, count=30)
+	assert inv.remove_stock(db_conn, case.id).quantity == -24
+	assert inv.get_stock(db_conn, corn.id) == 6
+
+
+def test_discarded_reason(db_conn, corn, can):
+	inv.add_stock(db_conn, can.id, count=5)
+	t = inv.remove_stock(db_conn, can.id, count=2, reason=Reason.DISCARDED)
+	assert t.reason == Reason.DISCARDED
+	assert inv.get_stock(db_conn, corn.id) == 3
+
+
+def test_reason_can_be_given_as_plain_string(db_conn, can):
+	assert inv.remove_stock(db_conn, can.id, reason="discarded").reason == Reason.DISCARDED
+
+
+def test_unknown_reason_is_rejected(db_conn, can):
+	with pytest.raises(InventoryError, match="recognized reason"):
+		inv.remove_stock(db_conn, can.id, reason="stolen by raccoons")
+
+
+@pytest.mark.parametrize("reason", [Reason.DISTRIBUTED, Reason.DISCARDED, Reason.ADJUSTMENT])
+def test_add_stock_rejects_outgoing_and_adjustment_reasons(db_conn, can, reason):
+	with pytest.raises(InventoryError, match="adding"):
+		inv.add_stock(db_conn, can.id, reason=reason)
+
+
+@pytest.mark.parametrize("reason", [Reason.DONATION, Reason.ADJUSTMENT])
+def test_remove_stock_rejects_incoming_and_adjustment_reasons(db_conn, can, reason):
+	with pytest.raises(InventoryError, match="removing"):
+		inv.remove_stock(db_conn, can.id, reason=reason)
+
+
+@pytest.mark.parametrize("count", [0, -1])
+def test_count_must_be_at_least_one(db_conn, can, count):
+	with pytest.raises(InventoryError, match="at least 1"):
+		inv.add_stock(db_conn, can.id, count=count)
+	with pytest.raises(InventoryError, match="at least 1"):
+		inv.remove_stock(db_conn, can.id, count=count)
+
+
+def test_misc_requires_a_note(db_conn, can):
+	with pytest.raises(InventoryError, match="note"):
+		inv.add_stock(db_conn, can.id, reason=Reason.MISC)
+	with pytest.raises(InventoryError, match="note"):
+		inv.remove_stock(db_conn, can.id, reason=Reason.MISC, note="   ")
+
+
+def test_misc_works_in_both_directions_with_a_note(db_conn, corn, can):
+	added = inv.add_stock(db_conn, can.id, count=5, reason=Reason.MISC, note="Bought at store")
+	removed = inv.remove_stock(db_conn, can.id, count=2, reason=Reason.MISC, note="Sent to church pantry")
+	assert (added.quantity, added.note) == (5, "Bought at store")
+	assert (removed.quantity, removed.note) == (-2, "Sent to church pantry")
+	assert inv.get_stock(db_conn, corn.id) == 3
+
+
+def test_notes_are_trimmed_and_blank_notes_become_none(db_conn, can):
+	assert inv.add_stock(db_conn, can.id, note="  from the Smiths  ").note == "from the Smiths"
+	assert inv.add_stock(db_conn, can.id, note="   ").note is None
+
+
+def test_note_length_limit(db_conn, can):
+	with pytest.raises(InventoryError, match="too long"):
+		inv.add_stock(db_conn, can.id, note="x" * (inv.MAX_NOTE_LENGTH + 1))
+
+
+def test_stock_can_go_negative(db_conn, corn, can):
+	inv.add_stock(db_conn, can.id, count=2)
+	inv.remove_stock(db_conn, can.id, count=5)
+	assert inv.get_stock(db_conn, corn.id) == -3
+
+
+def test_movement_for_missing_product_raises(db_conn):
+	with pytest.raises(InventoryError, match="doesn't exist"):
+		inv.add_stock(db_conn, 999)
+
+
+def test_rejected_movement_writes_nothing(db_conn, can):
+	with pytest.raises(InventoryError):
+		inv.add_stock(db_conn, can.id, reason=Reason.MISC)
+	assert inv.list_recent_transactions(db_conn) == []
+
+
+def test_stock_is_per_category(db_conn, corn, can):
+	beans = inv.create_category(db_conn, "Beans")
+	bean_can = inv.create_product(db_conn, OTHER_BARCODE, "Black beans", beans.id)
+	inv.add_stock(db_conn, can.id, count=3)
+	inv.add_stock(db_conn, bean_can.id, count=7)
+	assert inv.get_stock(db_conn, corn.id) == 3
+	assert inv.get_stock(db_conn, beans.id) == 7
+
+
+# --- undo (voiding)
+
+
+def test_void_removes_entry_from_stock_but_keeps_history(db_conn, corn, can):
+	inv.add_stock(db_conn, can.id, count=10)
+	removal = inv.remove_stock(db_conn, can.id, count=4)
+
+	voided = inv.void_transaction(db_conn, removal.id)
+
+	assert voided.voided is True
+	assert voided.quantity == -4
+	assert inv.get_stock(db_conn, corn.id) == 10
+	assert inv.get_transaction(db_conn, removal.id).voided is True
+
+
+def test_void_twice_is_rejected(db_conn, can):
+	t = inv.add_stock(db_conn, can.id)
+	inv.void_transaction(db_conn, t.id)
+	with pytest.raises(InventoryError, match="already been undone"):
+		inv.void_transaction(db_conn, t.id)
+
+
+def test_void_missing_entry_raises(db_conn):
+	with pytest.raises(InventoryError, match="doesn't exist"):
+		inv.void_transaction(db_conn, 999)
+
+
+# --- shelf-count adjustments
+
+
+def test_adjust_up(db_conn, corn, can):
+	inv.add_stock(db_conn, can.id, count=24)
+	t = inv.adjust_to_count(db_conn, corn.id, 31, note="Shelf count")
+	assert t.quantity == 7
+	assert t.reason == Reason.ADJUSTMENT
+	assert t.product_id is None
+	assert t.product_name is None
+	assert t.note == "Shelf count"
+	assert inv.get_stock(db_conn, corn.id) == 31
+
+
+def test_adjust_down(db_conn, corn, can):
+	inv.add_stock(db_conn, can.id, count=24)
+	assert inv.adjust_to_count(db_conn, corn.id, 20).quantity == -4
+	assert inv.get_stock(db_conn, corn.id) == 20
+
+
+def test_adjust_from_negative_stock(db_conn, corn, can):
+	inv.remove_stock(db_conn, can.id, count=3)
+	assert inv.adjust_to_count(db_conn, corn.id, 10).quantity == 13
+	assert inv.get_stock(db_conn, corn.id) == 10
+
+
+def test_adjust_to_zero(db_conn, corn, can):
+	inv.add_stock(db_conn, can.id, count=5)
+	assert inv.adjust_to_count(db_conn, corn.id, 0).quantity == -5
+	assert inv.get_stock(db_conn, corn.id) == 0
+
+
+def test_adjust_when_count_is_already_right_records_nothing(db_conn, corn, can):
+	inv.add_stock(db_conn, can.id, count=5)
+	assert inv.adjust_to_count(db_conn, corn.id, 5) is None
+	assert len(inv.list_recent_transactions(db_conn)) == 1
+
+
+def test_adjust_ignores_voided_entries(db_conn, corn, can):
+	inv.add_stock(db_conn, can.id, count=5)
+	mistake = inv.add_stock(db_conn, can.id, count=100)
+	inv.void_transaction(db_conn, mistake.id)
+	assert inv.adjust_to_count(db_conn, corn.id, 8).quantity == 3
+
+
+def test_negative_shelf_count_is_rejected(db_conn, corn):
+	with pytest.raises(InventoryError, match="negative"):
+		inv.adjust_to_count(db_conn, corn.id, -1)
+
+
+def test_adjust_missing_category_raises(db_conn):
+	with pytest.raises(InventoryError, match="doesn't exist"):
+		inv.adjust_to_count(db_conn, 999, 5)
+
+
+# --- stock levels
+
+
+def test_stock_levels_list_every_category_alphabetically(db_conn, corn, can):
+	inv.create_category(db_conn, "beans")
+	inv.add_stock(db_conn, can.id, count=40)
+	levels = inv.list_stock_levels(db_conn)
+	assert [(level.name, level.quantity) for level in levels] == [("beans", 0), ("Canned corn", 40)]
+
+
+def test_stock_levels_include_categories_whose_only_transactions_are_voided(db_conn, corn, can):
+	t = inv.add_stock(db_conn, can.id, count=5)
+	inv.void_transaction(db_conn, t.id)
+	levels = inv.list_stock_levels(db_conn)
+	assert [(level.name, level.quantity) for level in levels] == [("Canned corn", 0)]
+
+
+def test_stock_levels_hide_archived_unless_asked(db_conn, corn):
+	beans = inv.create_category(db_conn, "Beans")
+	archive(db_conn, beans.id)
+	assert [level.name for level in inv.list_stock_levels(db_conn)] == ["Canned corn"]
+	assert [level.name for level in inv.list_stock_levels(db_conn, include_archived=True)] == ["Beans", "Canned corn"]
+
+
+@pytest.mark.parametrize(
+	"threshold, quantity, expected_low",
+	[
+		(30, 31, False),
+		(30, 30, True),
+		(30, 5, True),
+		(30, -2, True),
+		(0, 0, False),   # threshold 0 means "never warn"
+		(0, -5, False),
+	],
+)
+def test_is_low(threshold, quantity, expected_low):
+	level = inv.StockLevel(category_id=1, name="x", low_stock_threshold=threshold, quantity=quantity)
+	assert level.is_low is expected_low
+
+
+# --- recent transactions
+
+
+def test_recent_transactions_newest_first_with_limit(db_conn, can):
+	first = inv.add_stock(db_conn, can.id, count=1)
+	second = inv.add_stock(db_conn, can.id, count=2)
+	third = inv.remove_stock(db_conn, can.id, count=1)
+
+	assert [t.id for t in inv.list_recent_transactions(db_conn)] == [third.id, second.id, first.id]
+	assert [t.id for t in inv.list_recent_transactions(db_conn, limit=2)] == [third.id, second.id]
+
+
+def test_recent_transactions_include_voided_entries(db_conn, can):
+	t = inv.add_stock(db_conn, can.id)
+	inv.void_transaction(db_conn, t.id)
+	assert [entry.voided for entry in inv.list_recent_transactions(db_conn)] == [True]
+
+
+# --- dataclasses are read-only
+
+
+def test_returned_objects_are_frozen(db_conn, corn):
+	with pytest.raises(AttributeError):
+		corn.name = "Something else"
