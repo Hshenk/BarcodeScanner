@@ -36,6 +36,7 @@ from foodbank import db
 from foodbank import inventory as inv
 from foodbank.inventory import InventoryError, Product, Reason, Transaction
 from foodbank.ui import sounds
+from foodbank.ui.new_item_dialog import NewItemDialog
 from foodbank.ui.common import (
 	BLUE,
 	GREEN,
@@ -124,6 +125,7 @@ class ScanScreen(QWidget):
 		self.mode = Mode.ADD
 		self.count = 1
 		self.last_transaction_id: int | None = None
+		self.last_category_id: int | None = None
 		self.feedback_kind = "info"
 
 		# Lets the style sheet paint this widget's background (a plain QWidget
@@ -340,7 +342,7 @@ class ScanScreen(QWidget):
 			return
 		self._record(product)
 
-	def _record(self, product: Product) -> None:
+	def _record(self, product: Product, intro: str = "") -> None:
 		reason = self.current_reason()
 		count = self.count
 		note = None
@@ -362,11 +364,12 @@ class ScanScreen(QWidget):
 
 		log.info("Recorded %+d of %r (%s)", transaction.quantity, product.name, reason)
 		self.last_transaction_id = transaction.id
+		self.last_category_id = product.category_id
 		self.set_count(1)
 		self.refresh_recent()
 
 		verb = "Added" if self.mode is Mode.ADD else "Removed"
-		message = f"{verb} {count} × {product.name}"
+		message = f"{intro}{verb} {count} × {product.name}"
 		if product.units_per_scan > 1:
 			message += f" = {abs(transaction.quantity)} items"
 		stock = inv.get_stock(self.conn, product.category_id)
@@ -378,8 +381,13 @@ class ScanScreen(QWidget):
 			self.show_feedback(message, "success")
 
 	def _handle_unknown_barcode(self, code: str) -> None:
-		# Temporary: guide 05 replaces this with the "new item" dialog.
-		self.show_feedback(f"This barcode isn't registered yet: {code}\n(Registering new items comes in guide 05.)", "warning")
+		sounds.play("warning")  # A dialog is about to appear; get their attention.
+		product = self._register_new_item(code)
+		self.focus_scan_box()
+		if product is None:
+			self.show_feedback(f"Nothing was recorded. The barcode {code} still isn't registered.", "warning")
+			return
+		self._record(product, intro="New item saved. ")
 
 	def undo_last(self) -> None:
 		if self.last_transaction_id is None:
@@ -412,6 +420,18 @@ class ScanScreen(QWidget):
 	def _ask_for_note(self) -> str | None:
 		text, ok = QInputDialog.getText(self, "Add a note", 'What is this "Other" entry for?')
 		return text.strip() if ok and text.strip() else None
+
+	def _register_new_item(self, code: str) -> Product | None:
+		verb = "add" if self.mode is Mode.ADD else "remove"
+		dialog = NewItemDialog(
+			self.conn,
+			code,
+			save_text=f"Save and {verb} it",
+			default_category_id=self.last_category_id,
+			parent=self,
+		)
+		dialog.exec()
+		return dialog.product
 
 	def _ask_for_amount(self) -> int | None:
 		value, ok = QInputDialog.getInt(self, "How many?", "How many of the next item?", self.count, 1, MAX_COUNT)

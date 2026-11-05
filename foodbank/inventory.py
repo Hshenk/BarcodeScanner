@@ -252,6 +252,24 @@ def find_product_by_barcode(conn: sqlite3.Connection, barcode: str) -> Product |
 	row = conn.execute("SELECT * FROM products WHERE barcode = ?", (code,)).fetchone()
 	return Product.from_row(row) if row else None
 
+def register_product(
+	conn: sqlite3.Connection,
+	barcode: str,
+	name: str,
+	category_name: str,
+	units_per_scan: int = 1,
+) -> Product:
+	"""Register a new barcode, creating its category first if no category has that name.
+
+	All or nothing: if the product can't be created, a category created for it is rolled back too.
+	"""
+	is_custom = barcodes.is_custom_code(_normalize_barcode(barcode))
+	with atomic(conn):
+		category = find_category_by_name(conn, category_name)
+		if category is None:
+			category = create_category(conn, category_name)
+		return create_product(conn, barcode, name, category.id, units_per_scan, is_custom)
+
 
 # --- Stock movements --------------------------------------------------------------
 

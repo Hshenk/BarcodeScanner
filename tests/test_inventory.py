@@ -434,3 +434,191 @@ def test_recent_transactions_include_voided_entries(db_conn, can):
 def test_returned_objects_are_frozen(db_conn, corn):
 	with pytest.raises(AttributeError):
 		corn.name = "Something else"
+
+
+# --- registering new items (guide 05)
+
+
+def test_register_product_in_existing_category_ignoring_case(db_conn, corn):
+	product = inv.register_product(db_conn, CAN_BARCODE, "Corn 15oz", "  CANNED  corn ")
+	assert product.category_id == corn.id
+	assert len(inv.list_categories(db_conn)) == 1
+
+
+def test_register_product_creates_missing_category(db_conn):
+	product = inv.register_product(db_conn, CAN_BARCODE, "Corn 15oz", "  Canned   veg ")
+	category = inv.get_category(db_conn, product.category_id)
+	assert category.name == "Canned veg"
+	assert category.low_stock_threshold == 0
+
+
+def test_register_case_product(db_conn, corn):
+	product = inv.register_product(db_conn, CASE_BARCODE, "Corn case", "Canned corn", units_per_scan=24)
+	assert product.units_per_scan == 24
+	assert product.barcode == CASE_BARCODE
+
+
+def test_register_custom_code_is_marked_custom(db_conn):
+	assert inv.register_product(db_conn, "fb00007", "Apples", "Produce").is_custom is True
+	assert inv.register_product(db_conn, CAN_BARCODE, "Corn", "Produce").is_custom is False
+
+
+@pytest.mark.parametrize(
+	"barcode, name, message",
+	[
+		(CAN_BARCODE, "   ", "enter a product name"),
+		("123", "Corn", "too short"),
+		(CAN_BARCODE, "Corn", "already registered"),
+	],
+)
+def test_failed_registration_does_not_leave_a_new_category_behind(db_conn, corn, can, barcode, name, message):
+	with pytest.raises(InventoryError, match=message):
+		inv.register_product(db_conn, barcode, name, "Brand new category")
+	assert [c.name for c in inv.list_categories(db_conn)] == ["Canned corn"]
+
+
+def test_register_with_blank_category_is_rejected(db_conn):
+	with pytest.raises(InventoryError, match="enter a category name"):
+		inv.register_product(db_conn, CAN_BARCODE, "Corn", "  ")
+	assert inv.find_product_by_barcode(db_conn, CAN_BARCODE) is None
+
+
+# --- category management (guide 06)
+
+
+def test_set_low_stock_threshold(db_conn, corn):
+	assert inv.set_low_stock_threshold(db_conn, corn.id, 12).low_stock_threshold == 12
+	assert inv.set_low_stock_threshold(db_conn, corn.id, 0).low_stock_threshold == 0
+
+
+def test_negative_threshold_update_is_rejected(db_conn, corn):
+	with pytest.raises(InventoryError, match="negative"):
+		inv.set_low_stock_threshold(db_conn, corn.id, -1)
+	assert inv.get_category(db_conn, corn.id).low_stock_threshold == 30
+
+
+def test_threshold_for_missing_category_raises(db_conn):
+	with pytest.raises(InventoryError, match="doesn't exist"):
+		inv.set_low_stock_threshold(db_conn, 999, 5)
+
+
+def test_rename_category(db_conn, corn):
+	assert inv.rename_category(db_conn, corn.id, "  Corn,   canned ").name == "Corn, canned"
+
+
+def test_rename_category_to_change_only_capitalization(db_conn, corn):
+	assert inv.rename_category(db_conn, corn.id, "CANNED CORN").name == "CANNED CORN"
+
+
+def test_rename_to_another_categorys_name_suggests_merge(db_conn, corn):
+	inv.create_category(db_conn, "Beans")
+	with pytest.raises(InventoryError, match="use Merge"):
+		inv.rename_category(db_conn, corn.id, "beans")
+	assert inv.get_category(db_conn, corn.id).name == "Canned corn"
+
+
+def test_rename_to_blank_is_rejected(db_conn, corn):
+	with pytest.raises(InventoryError, match="enter a category name"):
+		inv.rename_category(db_conn, corn.id, "   ")
+
+
+def test_archive_and_restore_empty_category(db_conn, corn):
+	assert inv.archive_category(db_conn, corn.id).archived is True
+	assert inv.list_categories(db_conn) == []
+	assert inv.restore_category(db_conn, corn.id).archived is False
+	assert [c.name for c in inv.list_categories(db_conn)] == ["Canned corn"]
+
+
+@pytest.mark.parametrize("quantity", [5, -2])
+def test_archive_with_stock_left_is_refused(db_conn, corn, can, quantity):
+	inv.adjust_to_count(db_conn, corn.id, 0)
+	if quantity > 0:
+		inv.add_stock(db_conn, can.id, count=quantity)
+	else:
+		inv.remove_stock(db_conn, can.id, count=-quantity)
+	with pytest.raises(InventoryError, match=f"still shows {quantity} in stock"):
+		inv.archive_category(db_conn, corn.id)
+	assert inv.get_category(db_conn, corn.id).archived is False
+
+
+def test_archive_after_counting_down_to_zero(db_conn, corn, can):
+	inv.add_stock(db_conn, can.id, count=5)
+	inv.adjust_to_count(db_conn, corn.id, 0)
+	assert inv.archive_category(db_conn, corn.id).archived is True
+
+
+def test_scanning_an_item_restores_its_archived_category(db_conn, corn, can):
+	inv.archive_category(db_conn, corn.id)
+	inv.add_stock(db_conn, can.id, count=2)
+	assert inv.get_category(db_conn, corn.id).archived is False
+	assert [level.name for level in inv.list_stock_levels(db_conn)] == ["Canned corn"]
+
+
+def test_failed_scan_does_not_restore_archived_category(db_conn, corn, can):
+	inv.archive_category(db_conn, corn.id)
+	with pytest.raises(InventoryError):
+		inv.add_stock(db_conn, can.id, reason=Reason.MISC)  # no note
+	assert inv.get_category(db_conn, corn.id).archived is True
+
+
+def test_registering_under_archived_name_restores_it(db_conn, corn):
+	inv.archive_category(db_conn, corn.id)
+	product = inv.register_product(db_conn, CAN_BARCODE, "Corn 15oz", "canned corn")
+	assert product.category_id == corn.id
+	assert inv.get_category(db_conn, corn.id).archived is False
+
+
+def test_stock_levels_report_archived_flag(db_conn, corn):
+	beans = inv.create_category(db_conn, "Beans")
+	inv.archive_category(db_conn, beans.id)
+	levels = {level.name: level.archived for level in inv.list_stock_levels(db_conn, include_archived=True)}
+	assert levels == {"Beans": True, "Canned corn": False}
+
+
+def test_merge_moves_items_history_and_stock(db_conn, corn, can):
+	duplicate = inv.create_category(db_conn, "Corn (canned)")
+	other_can = inv.create_product(db_conn, OTHER_BARCODE, "Store brand corn", duplicate.id)
+	inv.add_stock(db_conn, can.id, count=10)
+	inv.add_stock(db_conn, other_can.id, count=4)
+	voided = inv.add_stock(db_conn, other_can.id, count=100)
+	inv.void_transaction(db_conn, voided.id)
+
+	merged = inv.merge_categories(db_conn, duplicate.id, corn.id)
+
+	assert merged.id == corn.id
+	assert merged.low_stock_threshold == 30  # the target keeps its own settings
+	assert inv.get_stock(db_conn, corn.id) == 14
+	assert inv.get_product(db_conn, other_can.id).category_id == corn.id
+	assert {t.category_name for t in inv.list_recent_transactions(db_conn)} == {"Canned corn"}
+	assert inv.get_transaction(db_conn, voided.id).voided is True
+	assert [c.name for c in inv.list_categories(db_conn, include_archived=True)] == ["Canned corn"]
+	with pytest.raises(InventoryError, match="doesn't exist"):
+		inv.get_category(db_conn, duplicate.id)
+
+
+def test_merge_frees_the_old_name(db_conn, corn):
+	duplicate = inv.create_category(db_conn, "Corn")
+	inv.merge_categories(db_conn, duplicate.id, corn.id)
+	assert inv.create_category(db_conn, "Corn").name == "Corn"
+
+
+def test_merge_into_archived_category_restores_it(db_conn, corn, can):
+	beans = inv.create_category(db_conn, "Beans")
+	inv.archive_category(db_conn, beans.id)
+	inv.add_stock(db_conn, can.id, count=3)
+	merged = inv.merge_categories(db_conn, corn.id, beans.id)
+	assert merged.archived is False
+	assert inv.get_stock(db_conn, beans.id) == 3
+
+
+def test_merge_into_itself_is_rejected(db_conn, corn):
+	with pytest.raises(InventoryError, match="itself"):
+		inv.merge_categories(db_conn, corn.id, corn.id)
+
+
+@pytest.mark.parametrize("which", ["source", "target"])
+def test_merge_with_missing_category_raises(db_conn, corn, which):
+	ids = (999, corn.id) if which == "source" else (corn.id, 999)
+	with pytest.raises(InventoryError, match="doesn't exist"):
+		inv.merge_categories(db_conn, *ids)
+	assert inv.get_category(db_conn, corn.id) == corn

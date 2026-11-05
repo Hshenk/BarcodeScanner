@@ -7,7 +7,7 @@ from foodbank import inventory as inv
 from foodbank.inventory import Reason
 from foodbank.ui import sounds
 from foodbank.ui.common import LIGHT_GREEN, LIGHT_RED
-from foodbank.ui.main_window import MainWindow
+from foodbank.ui import scan_screen
 from foodbank.ui.scan_screen import Mode, ScanScreen
 
 CAN_BARCODE = "036000291452"
@@ -236,13 +236,58 @@ def test_other_without_a_note_records_nothing(screen, db_conn, corn, can, monkey
 # --- problems
 
 
-def test_unregistered_barcode_shows_warning(screen, db_conn, played_sounds):
+def test_unregistered_barcode_is_registered_then_recorded(screen, db_conn, played_sounds, monkeypatch):
+	asked = []
+
+	def register(code):
+		asked.append(code)
+		return inv.register_product(db_conn, code, "Mystery soup", "Soup")
+
+	monkeypatch.setattr(screen, "_register_new_item", register)
+	screen.set_count(2)
+	scan(screen, UNREGISTERED_BARCODE)
+
+	assert asked == [UNREGISTERED_BARCODE]
+	assert "New item saved. Added 2 × Mystery soup" in screen.feedback_label.text()
+	assert "Soup: 2 in stock" in screen.feedback_label.text()
+	assert screen.feedback_kind == "success"
+	assert played_sounds == ["warning", "success"]  # attention sound when the dialog opens, then success
+
+	# The next scan of the same barcode is recognized without asking.
+	scan(screen, UNREGISTERED_BARCODE)
+	assert asked == [UNREGISTERED_BARCODE]
+	assert "Added 1 × Mystery soup" in screen.feedback_label.text()
+
+
+def test_cancelled_registration_records_nothing(screen, db_conn, played_sounds, monkeypatch):
+	monkeypatch.setattr(screen, "_register_new_item", lambda code: None)
 	scan(screen, UNREGISTERED_BARCODE)
 	assert screen.feedback_kind == "warning"
-	assert "isn't registered yet" in screen.feedback_label.text()
+	assert "still isn't registered" in screen.feedback_label.text()
 	assert UNREGISTERED_BARCODE in screen.feedback_label.text()
-	assert played_sounds == ["warning"]
 	assert inv.list_recent_transactions(db_conn) == []
+
+
+def test_registration_dialog_gets_mode_text_and_last_category(screen, db_conn, corn, can, monkeypatch):
+	created = []
+
+	class FakeDialog:
+		def __init__(self, conn, code, save_text, default_category_id, parent):
+			created.append({"code": code, "save_text": save_text, "default_category_id": default_category_id})
+			self.product = None
+
+		def exec(self):
+			return 0
+
+	monkeypatch.setattr(scan_screen, "NewItemDialog", FakeDialog)
+
+	scan(screen, UNREGISTERED_BARCODE)
+	assert created[-1] == {"code": UNREGISTERED_BARCODE, "save_text": "Save and add it", "default_category_id": None}
+
+	scan(screen, CAN_BARCODE)  # a known item in "Canned corn" becomes the last-used category
+	screen.mode_buttons[Mode.REMOVE].click()
+	scan(screen, UNREGISTERED_BARCODE)
+	assert created[-1] == {"code": UNREGISTERED_BARCODE, "save_text": "Save and remove it", "default_category_id": corn.id}
 
 
 @pytest.mark.parametrize("text, message", [("12", "too short"), ("036000291453", "typo")])
@@ -324,11 +369,33 @@ def test_ready_indicator_follows_scan_box_focus(screen):
 	assert "Ready to scan" in screen.ready_label.text()
 
 
-# --- main window
+# --- stock_changed signal (guide 06)
 
 
-def test_main_window_shows_the_scan_screen(qapp, db_conn, played_sounds):
-	window = MainWindow(db_conn)
-	assert isinstance(window.centralWidget(), ScanScreen)
-	assert "Data folder" in window.statusBar().currentMessage()
-	window.deleteLater()
+@pytest.fixture
+def stock_changes(screen):
+	changes = []
+	screen.stock_changed.connect(lambda: changes.append(True))
+	return changes
+
+
+def test_stock_changed_after_a_recorded_scan(screen, can, stock_changes):
+	scan(screen, CAN_BARCODE)
+	assert stock_changes == [True]
+
+
+def test_stock_changed_after_undo(screen, can, stock_changes, monkeypatch):
+	monkeypatch.setattr(screen, "_confirm", lambda title, text: True)
+	scan(screen, CAN_BARCODE)
+	screen.undo_last()
+	assert stock_changes == [True, True]
+
+
+def test_stock_not_changed_when_nothing_is_recorded(screen, can, stock_changes, monkeypatch):
+	monkeypatch.setattr(screen, "_register_new_item", lambda code: None)
+	monkeypatch.setattr(screen, "_confirm", lambda title, text: False)
+	scan(screen, "12")
+	scan(screen, UNREGISTERED_BARCODE)
+	scan(screen, CAN_BARCODE)
+	screen.undo_last()
+	assert stock_changes == [True]

@@ -1,0 +1,84 @@
+import pytest
+from PySide6.QtCore import Qt
+
+from foodbank import inventory as inv
+from foodbank.ui import sounds
+from foodbank.ui.main_window import MainWindow
+from foodbank.ui.scan_screen import Mode, ScanScreen
+from foodbank.ui.stock_screen import StockScreen
+
+CAN_BARCODE = "036000291452"
+
+
+@pytest.fixture(autouse=True)
+def silent(monkeypatch):
+	monkeypatch.setattr(sounds, "play", lambda kind: None)
+
+
+@pytest.fixture
+def corn(db_conn):
+	return inv.create_category(db_conn, "Canned corn", low_stock_threshold=5)
+
+
+@pytest.fixture
+def can(db_conn, corn):
+	return inv.create_product(db_conn, CAN_BARCODE, "Corn 15oz", corn.id)
+
+
+@pytest.fixture
+def window(qapp, db_conn):
+	widget = MainWindow(db_conn)
+	yield widget
+	widget.close()
+	widget.deleteLater()
+
+
+def tab_labels(window):
+	return [window.tabs.tabText(i) for i in range(window.tabs.count())]
+
+
+def test_has_scan_and_stock_tabs(window):
+	assert isinstance(window.tabs.widget(0), ScanScreen)
+	assert isinstance(window.tabs.widget(1), StockScreen)
+	assert window.tabs.currentWidget() is window.scan_screen
+	assert window.tabs.tabBar().focusPolicy() == Qt.FocusPolicy.NoFocus
+	assert "Data folder" in window.statusBar().currentMessage()
+
+
+def test_stock_tab_label_shows_low_count_from_the_start(qapp, db_conn, corn):
+	window = MainWindow(db_conn)  # corn: 0 in stock, warns at 5
+	assert tab_labels(window) == ["Scan", "Stock (1 low)"]
+
+
+def test_stock_tab_label_follows_scans(db_conn, corn, can, window):
+	# (corn and can come before window so they exist when the window is built)
+	assert tab_labels(window)[1] == "Stock (1 low)"
+	window.scan_screen.set_count(6)
+	window.scan_screen.process_scan(CAN_BARCODE)
+	assert tab_labels(window)[1] == "Stock"
+	window.scan_screen.mode_buttons[Mode.REMOVE].click()
+	window.scan_screen.process_scan(CAN_BARCODE)
+	assert tab_labels(window)[1] == "Stock (1 low)"
+
+
+def test_switching_to_stock_tab_refreshes_it(window, db_conn, corn, can):
+	inv.add_stock(db_conn, can.id, count=40)  # changed behind the screen's back
+	window.tabs.setCurrentWidget(window.stock_screen)
+	assert window.stock_screen.table.item(0, 1).text() == "40"
+	assert tab_labels(window)[1] == "Stock"
+
+
+def test_switching_back_to_scan_tab_refreshes_recent_entries(window, db_conn, corn):
+	window.tabs.setCurrentWidget(window.stock_screen)
+	inv.adjust_to_count(db_conn, corn.id, 9)  # e.g. "Correct the count" on the Stock tab
+	window.tabs.setCurrentWidget(window.scan_screen)
+	assert window.scan_screen.recent_table.rowCount() == 1
+	assert window.scan_screen.recent_table.item(0, 2).text() == "(count correction)"
+
+
+def test_switching_back_to_scan_tab_focuses_scan_box(window, monkeypatch):
+	focused = []
+	monkeypatch.setattr(window.scan_screen, "focus_scan_box", lambda: focused.append(True))
+	window.tabs.setCurrentWidget(window.stock_screen)
+	window.tabs.setCurrentWidget(window.scan_screen)
+	assert focused == [True]
