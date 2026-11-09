@@ -68,6 +68,11 @@ MIGRATIONS: list[list[str]] = [
 		"CREATE INDEX idx_transactions_category ON transactions(category_id)",
 		"CREATE INDEX idx_transactions_time ON transactions(timestamp)",
 	],
+	# Version 2 (guide 07a): a case's barcode can point at the single item it holds.
+	[
+		"ALTER TABLE products ADD COLUMN contains_product_id INTEGER REFERENCES products(id)",
+		"CREATE INDEX idx_products_contains ON products(contains_product_id)",
+	],
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)

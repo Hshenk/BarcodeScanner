@@ -57,6 +57,14 @@ class NewItemDialog(QDialog):
 		self.product: Product | None = None
 		self._categories = inv.list_categories(conn)
 
+		self._category_names = {category.id: category.name for category in self._categories}
+		# Labeled "Corn 15oz  ·  Canned corn" so items with the same name can be told apart.
+		self._case_targets = {
+			f"{item.name}  ·  {self._category_names[item.category_id]}": item
+			for item in inv.list_case_targets(conn)
+		}
+
+
 		self.setWindowTitle("New item")
 		self.setMinimumWidth(640)
 		set_font(self, 14)
@@ -85,18 +93,36 @@ class NewItemDialog(QDialog):
 		self.category_box.editTextChanged.connect(self._update_category_hint)
 		self._select_default_category(default_category_id)
 
-		# --- Case size
+		# --- Case size, and (optionally) the item the case holds
 		self.case_check = QCheckBox("This barcode is on a case or box of several items")
 		self.units_box = QSpinBox()
 		self.units_box.setRange(2, MAX_CASE_SIZE)
 		self.units_box.setValue(DEFAULT_CASE_SIZE)
-		self.units_box.setEnabled(False)
-		self.case_check.toggled.connect(self.units_box.setEnabled)
+		self.contains_box = QComboBox()
+		self.contains_box.setEditable(True)
+		self.contains_box.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+		self.contains_box.addItems(list(self._case_targets))
+		self.contains_box.setCurrentIndex(-1)
+		self.contains_box.lineEdit().setPlaceholderText("Optional: the single item inside")
+		contains_completer = self.contains_box.completer()
+		contains_completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+		contains_completer.setFilterMode(Qt.MatchFlag.MatchContains)
+		contains_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+		self.case_hint = QLabel()
+		self.case_hint.setWordWrap(True)
+		set_font(self.case_hint, 11)
+
+		self.case_check.toggled.connect(self._update_case)
+		self.units_box.valueChanged.connect(self._update_case)
+		self.contains_box.editTextChanged.connect(self._update_case)
+
 		units_row = QHBoxLayout()
 		units_row.addSpacing(28)
 		units_row.addWidget(QLabel("Items in the case:"))
 		units_row.addWidget(self.units_box)
-		units_row.addStretch()
+		units_row.addWidget(QLabel("of"))
+		units_row.addWidget(self.contains_box, stretch=1)
+
 
 		# --- Errors and buttons
 		self.error_label = QLabel()
@@ -125,6 +151,9 @@ class NewItemDialog(QDialog):
 		form.addRow("Category:", self._stacked(self.category_box, self.category_hint))
 		form.addRow("", self.case_check)
 		form.addRow("", units_row)
+		form.addRow("", units_row)
+		form.addRow("", self.case_hint)
+
 
 		layout = QVBoxLayout(self)
 		layout.addWidget(intro)
@@ -137,6 +166,7 @@ class NewItemDialog(QDialog):
 		if lookup_function is not None and barcode.isdigit():
 			self._start_lookup(lookup_function)
 		self.name_edit.setFocus()
+		self._update_case()
 
 	@staticmethod
 	def _stacked(widget: QWidget, note: QLabel) -> QVBoxLayout:
@@ -165,6 +195,35 @@ class NewItemDialog(QDialog):
 			self._set_note(self.category_hint, "", GRAY)
 		else:
 			self._set_note(self.category_hint, f'"{cleaned}" is a new category and will be created.', BLUE)
+
+	# --- Case contents -----------------------------------------------------------------
+
+	def _selected_case_target(self) -> Product | None:
+		return self._case_targets.get(self.contains_box.currentText().strip())
+
+	def _update_case(self) -> None:
+		"""Enable the case fields, lock the category for a linked case, and explain what will happen."""
+		is_case = self.case_check.isChecked()
+		self.units_box.setEnabled(is_case)
+		self.contains_box.setEnabled(is_case)
+		item = self._selected_case_target() if is_case else None
+		self.category_box.setEnabled(item is None)
+
+		if item is not None:
+			self.category_box.setEditText(self._category_names[item.category_id])
+			self._set_note(
+				self.case_hint,
+				f'Each scan of this case counts as {self.units_box.value()} × "{item.name}". '
+				"Cases are kept in the same category as the item inside.",
+				BLUE,
+			)
+		elif is_case and self.contains_box.currentText().strip():
+			self._set_note(self.case_hint, "Pick the item from the list, or leave it empty.", RED)
+		elif is_case:
+			self._set_note(self.case_hint, "Leave the item empty to count the case as an item of its own.", GRAY)
+		else:
+			self._set_note(self.case_hint, "", GRAY)
+
 
 	# --- Online name lookup ------------------------------------------------------------
 
@@ -203,16 +262,31 @@ class NewItemDialog(QDialog):
 		if name.strip().isdigit():
 			self._show_error("That looks like a barcode number. Please type what the item is.")
 			return
-		units_per_scan = self.units_box.value() if self.case_check.isChecked() else 1
+		units_per_scan = 1
+		contains_product_id = None
+		if self.case_check.isChecked():
+			units_per_scan = self.units_box.value()
+			if self.contains_box.currentText().strip():
+				item = self._selected_case_target()
+				if item is None:
+					self._show_error("Pick the item inside the case from the list, or leave it empty.")
+					return
+				contains_product_id = item.id
 		try:
 			self.product = inv.register_product(
-				self.conn, self.barcode, name, self.category_box.currentText(), units_per_scan
+				self.conn,
+				self.barcode,
+				name,
+				self.category_box.currentText(),
+				units_per_scan,
+				contains_product_id,
 			)
 		except InventoryError as error:
 			self._show_error(str(error))
 			return
 		log.info("Registered %s as %r", self.product.barcode, self.product.name)
 		self.accept()
+
 
 	def _show_error(self, message: str) -> None:
 		self.error_label.setText(message)

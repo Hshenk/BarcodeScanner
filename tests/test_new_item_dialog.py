@@ -255,3 +255,116 @@ def test_custom_codes_are_not_looked_up(make_dialog):
 	QTest.qWait(50)
 	assert calls == []
 	assert dialog.lookup_status.text() == ""
+
+
+# --- linking a case to the item it holds (guide 07a)
+
+CASE_BARCODE = "10036000291459"
+
+
+@pytest.fixture
+def items(db_conn, categories):
+	"""Two single items, plus things that must not be offered as case contents."""
+	corn = inv.create_product(db_conn, "036000291452", "Corn 15oz", categories["Canned corn"].id)
+	soup = inv.create_product(db_conn, "4006381333931", "Tomato soup", categories["Soup"].id)
+	inv.create_product(db_conn, "20036000291456", "Soup case", categories["Soup"].id, units_per_scan=12)
+	old = inv.create_category(db_conn, "Old stuff")
+	inv.create_product(db_conn, "00012345678905", "Discontinued", old.id)
+	inv.archive_category(db_conn, old.id)
+	return {"corn": corn, "soup": soup}
+
+
+CORN_LABEL = "Corn 15oz  ·  Canned corn"
+SOUP_LABEL = "Tomato soup  ·  Soup"
+
+
+def test_case_fields_are_disabled_until_case_is_ticked(make_dialog, items):
+	dialog = make_dialog(barcode=CASE_BARCODE)
+	assert not dialog.units_box.isEnabled()
+	assert not dialog.contains_box.isEnabled()
+	assert dialog.case_hint.text() == ""
+
+	dialog.case_check.setChecked(True)
+	assert dialog.units_box.isEnabled()
+	assert dialog.contains_box.isEnabled()
+	assert dialog.contains_box.currentText() == ""
+	assert "own" in dialog.case_hint.text()
+
+
+def test_only_single_items_are_offered_with_their_category(make_dialog, items):
+	box = make_dialog(barcode=CASE_BARCODE).contains_box
+	assert [box.itemText(i) for i in range(box.count())] == [CORN_LABEL, SOUP_LABEL]
+
+
+def test_picking_an_item_locks_the_category_and_explains(make_dialog, items):
+	dialog = make_dialog(barcode=CASE_BARCODE)
+	dialog.case_check.setChecked(True)
+	dialog.units_box.setValue(24)
+	dialog.contains_box.setEditText(CORN_LABEL)
+
+	assert dialog.category_box.currentText() == "Canned corn"
+	assert not dialog.category_box.isEnabled()
+	assert '24 × "Corn 15oz"' in dialog.case_hint.text()
+
+	dialog.units_box.setValue(12)
+	assert '12 × "Corn 15oz"' in dialog.case_hint.text()
+
+
+def test_unticking_the_case_unlocks_the_category(make_dialog, items):
+	dialog = make_dialog(barcode=CASE_BARCODE)
+	dialog.case_check.setChecked(True)
+	dialog.contains_box.setEditText(CORN_LABEL)
+	dialog.case_check.setChecked(False)
+	assert dialog.category_box.isEnabled()
+	assert dialog.case_hint.text() == ""
+
+
+def test_save_linked_case(make_dialog, db_conn, items, categories):
+	dialog = make_dialog(barcode=CASE_BARCODE)
+	dialog.name_edit.setText("Corn case")
+	dialog.case_check.setChecked(True)
+	dialog.units_box.setValue(24)
+	dialog.contains_box.setEditText(CORN_LABEL)
+	dialog.save_button.click()
+
+	product = dialog.product
+	assert product.contains_product_id == items["corn"].id
+	assert product.units_per_scan == 24
+	assert product.category_id == categories["Canned corn"].id
+
+
+def test_typed_item_not_in_the_list_is_refused(make_dialog, db_conn, items):
+	dialog = make_dialog(barcode=CASE_BARCODE)
+	fill(dialog, name="Corn case", category="Canned corn")
+	dialog.case_check.setChecked(True)
+	dialog.contains_box.setEditText("Corn")
+
+	assert "Pick the item from the list" in dialog.case_hint.text()
+	assert dialog.category_box.isEnabled()
+	dialog.save_button.click()
+	assert "Pick the item inside the case" in dialog.error_label.text()
+	assert dialog.product is None
+	assert inv.find_product_by_barcode(db_conn, CASE_BARCODE) is None
+
+
+def test_case_without_an_item_is_saved_unlinked(make_dialog, items, categories):
+	dialog = make_dialog(barcode=CASE_BARCODE)
+	fill(dialog, name="Mixed soup case", category="Soup")
+	dialog.case_check.setChecked(True)
+	dialog.units_box.setValue(12)
+	dialog.save_button.click()
+	assert dialog.product.contains_product_id is None
+	assert dialog.product.units_per_scan == 12
+	assert dialog.product.category_id == categories["Soup"].id
+
+
+def test_unticked_case_ignores_a_picked_item(make_dialog, items, categories):
+	dialog = make_dialog(barcode=CASE_BARCODE)
+	dialog.case_check.setChecked(True)
+	dialog.contains_box.setEditText(CORN_LABEL)
+	dialog.case_check.setChecked(False)
+	fill(dialog, name="Single corn", category="Soup")
+	dialog.save_button.click()
+	assert dialog.product.contains_product_id is None
+	assert dialog.product.units_per_scan == 1
+	assert dialog.product.category_id == categories["Soup"].id

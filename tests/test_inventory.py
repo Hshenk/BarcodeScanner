@@ -622,3 +622,207 @@ def test_merge_with_missing_category_raises(db_conn, corn, which):
 	with pytest.raises(InventoryError, match="doesn't exist"):
 		inv.merge_categories(db_conn, *ids)
 	assert inv.get_category(db_conn, corn.id) == corn
+
+
+# --- linked cases and item stock (guide 07a)
+
+HALF_CASE_BARCODE = "20036000291456"
+
+
+@pytest.fixture
+def linked_case(db_conn, corn, can):
+	"""A case of 24 cans, linked to the single can."""
+	return inv.create_product(db_conn, CASE_BARCODE, "Corn case", corn.id, units_per_scan=24, contains_product_id=can.id)
+
+
+def test_linked_case_points_at_its_item(db_conn, can, linked_case):
+	assert linked_case.contains_product_id == can.id
+	assert linked_case.item_id == can.id
+	assert can.contains_product_id is None
+	assert can.item_id == can.id
+	assert inv.get_product(db_conn, linked_case.id) == linked_case
+
+
+def test_case_cannot_hold_a_missing_item(db_conn, corn):
+	with pytest.raises(InventoryError, match="doesn't exist"):
+		inv.create_product(db_conn, CASE_BARCODE, "Corn case", corn.id, units_per_scan=24, contains_product_id=999)
+
+
+def test_case_cannot_hold_another_case(db_conn, corn, linked_case):
+	with pytest.raises(InventoryError, match="itself a case"):
+		inv.create_product(db_conn, OTHER_BARCODE, "Pallet", corn.id, units_per_scan=240, contains_product_id=linked_case.id)
+
+
+def test_case_must_share_its_items_category(db_conn, can):
+	beans = inv.create_category(db_conn, "Beans")
+	with pytest.raises(InventoryError, match="same category"):
+		inv.create_product(db_conn, CASE_BARCODE, "Corn case", beans.id, units_per_scan=24, contains_product_id=can.id)
+
+
+def test_register_linked_case_uses_the_items_category(db_conn, corn, can):
+	case = inv.register_product(db_conn, CASE_BARCODE, "Corn case", "  ", units_per_scan=24, contains_product_id=can.id)
+	assert case.category_id == corn.id
+	assert case.contains_product_id == can.id
+	assert [c.name for c in inv.list_categories(db_conn)] == ["Canned corn"]
+
+
+def test_register_linked_case_ignores_a_typed_category_name(db_conn, corn, can):
+	case = inv.register_product(db_conn, CASE_BARCODE, "Corn case", "Something else", 24, can.id)
+	assert case.category_id == corn.id
+	assert inv.find_category_by_name(db_conn, "Something else") is None
+
+
+def test_register_linked_case_restores_an_archived_category(db_conn, corn, can):
+	inv.archive_category(db_conn, corn.id)
+	inv.register_product(db_conn, CASE_BARCODE, "Corn case", "", 24, can.id)
+	assert inv.get_category(db_conn, corn.id).archived is False
+
+
+def test_register_case_with_missing_item_creates_nothing(db_conn):
+	with pytest.raises(InventoryError, match="doesn't exist"):
+		inv.register_product(db_conn, CASE_BARCODE, "Corn case", "New category", 24, 999)
+	assert inv.list_categories(db_conn, include_archived=True) == []
+
+
+def test_case_and_single_scans_add_up_on_the_item(db_conn, corn, can, linked_case):
+	inv.add_stock(db_conn, linked_case.id)  # +24
+	inv.remove_stock(db_conn, can.id, count=5)  # -5
+	assert inv.get_item_stock(db_conn, can.id) == 19
+	assert inv.get_item_stock(db_conn, linked_case.id) == 19  # asking via the case gives the item's stock
+	assert inv.get_stock(db_conn, corn.id) == 19
+
+
+def test_case_scans_are_still_recorded_against_the_case(db_conn, linked_case):
+	t = inv.add_stock(db_conn, linked_case.id)
+	assert (t.product_id, t.product_name, t.quantity) == (linked_case.id, "Corn case", 24)
+
+
+def test_item_stock_ignores_voided_entries(db_conn, can, linked_case):
+	inv.add_stock(db_conn, can.id, count=3)
+	mistake = inv.add_stock(db_conn, linked_case.id)
+	inv.void_transaction(db_conn, mistake.id)
+	assert inv.get_item_stock(db_conn, can.id) == 3
+
+
+def test_item_stock_ignores_whole_category_corrections(db_conn, corn, can):
+	inv.add_stock(db_conn, can.id, count=10)
+	inv.adjust_to_count(db_conn, corn.id, 7)
+	assert inv.get_item_stock(db_conn, can.id) == 10
+	assert inv.get_stock(db_conn, corn.id) == 7
+
+
+def test_unlinked_case_counts_as_its_own_item(db_conn, can, case):
+	inv.add_stock(db_conn, case.id)
+	inv.remove_stock(db_conn, can.id, count=24)
+	assert inv.get_item_stock(db_conn, case.id) == 24
+	assert inv.get_item_stock(db_conn, can.id) == -24
+
+
+def test_list_item_stock(db_conn, corn, can, linked_case):
+	beans = inv.create_category(db_conn, "Beans")
+	inv.create_product(db_conn, OTHER_BARCODE, "black beans", beans.id)
+	inv.add_stock(db_conn, linked_case.id, count=2)
+
+	items = inv.list_item_stock(db_conn)
+
+	# Alphabetical ignoring case; the linked case isn't listed on its own.
+	assert [(i.name, i.category_name, i.quantity, i.case_sizes) for i in items] == [
+		("black beans", "Beans", 0, ""),
+		("Corn 15oz", "Canned corn", 48, "24"),
+	]
+	assert items[1].product_id == can.id
+	assert items[1].barcode == "0" + CAN_BARCODE
+	assert items[1].archived is False
+
+
+def test_list_item_stock_shows_several_case_sizes(db_conn, corn, can, linked_case):
+	inv.create_product(db_conn, HALF_CASE_BARCODE, "Corn half case", corn.id, units_per_scan=12, contains_product_id=can.id)
+	sizes = inv.list_item_stock(db_conn)[0].case_sizes
+	assert sorted(sizes.split(", ")) == ["12", "24"]
+
+
+def test_list_item_stock_includes_unlinked_cases(db_conn, can, case):
+	assert [i.name for i in inv.list_item_stock(db_conn)] == ["Corn 15oz", "Corn 15oz (case)"]
+
+
+def test_list_item_stock_hides_archived_categories_unless_asked(db_conn, corn, can):
+	inv.archive_category(db_conn, corn.id)
+	assert inv.list_item_stock(db_conn) == []
+	items = inv.list_item_stock(db_conn, include_archived=True)
+	assert [(i.name, i.archived) for i in items] == [("Corn 15oz", True)]
+
+
+def test_list_category_corrections(db_conn, corn, can):
+	beans = inv.create_category(db_conn, "Beans")
+	pasta = inv.create_category(db_conn, "Pasta")
+	inv.add_stock(db_conn, can.id, count=10)
+	inv.adjust_to_count(db_conn, corn.id, 7)  # -3
+	inv.adjust_to_count(db_conn, beans.id, 5)  # +5
+	inv.adjust_to_count(db_conn, beans.id, 9)  # +4 more
+	inv.adjust_to_count(db_conn, pasta.id, 2)  # +2, then...
+	inv.adjust_to_count(db_conn, pasta.id, 0)  # -2: nets to zero, so it's left out
+	voided = inv.adjust_to_count(db_conn, corn.id, 100)
+	inv.void_transaction(db_conn, voided.id)
+	assert inv.list_category_corrections(db_conn) == {corn.id: -3, beans.id: 9}
+
+
+def test_category_stock_equals_items_plus_corrections(db_conn, corn, can, linked_case):
+	other = inv.create_product(db_conn, OTHER_BARCODE, "Store brand corn", corn.id)
+	inv.add_stock(db_conn, linked_case.id, count=2)
+	inv.remove_stock(db_conn, can.id, count=7)
+	inv.add_stock(db_conn, other.id, count=5)
+	inv.adjust_to_count(db_conn, corn.id, 40)
+	inv.adjust_item_to_count(db_conn, other.id, 2)
+	inv.remove_stock(db_conn, other.id, count=4)
+
+	items_total = sum(i.quantity for i in inv.list_item_stock(db_conn) if i.category_id == corn.id)
+	corrections = inv.list_category_corrections(db_conn).get(corn.id, 0)
+	assert items_total + corrections == inv.get_stock(db_conn, corn.id)
+
+
+def test_adjust_item_to_count(db_conn, corn, can, linked_case):
+	inv.add_stock(db_conn, linked_case.id)  # 24
+	t = inv.adjust_item_to_count(db_conn, can.id, 30, note="Shelf count")
+	assert (t.quantity, t.reason, t.product_id, t.note) == (6, Reason.ADJUSTMENT, can.id, "Shelf count")
+	assert inv.get_item_stock(db_conn, can.id) == 30
+	assert inv.get_stock(db_conn, corn.id) == 30
+	assert inv.list_category_corrections(db_conn) == {}  # tied to the item, not the whole category
+
+
+def test_adjust_item_down_and_via_its_case(db_conn, can, linked_case):
+	inv.add_stock(db_conn, can.id, count=10)
+	t = inv.adjust_item_to_count(db_conn, linked_case.id, 4)
+	assert (t.quantity, t.product_id) == (-6, can.id)  # recorded against the item, not the case
+	assert inv.get_item_stock(db_conn, can.id) == 4
+
+
+def test_adjust_item_when_already_right(db_conn, can):
+	inv.add_stock(db_conn, can.id, count=3)
+	assert inv.adjust_item_to_count(db_conn, can.id, 3) is None
+	assert len(inv.list_recent_transactions(db_conn)) == 1
+
+
+def test_adjust_item_rejects_negative_and_missing(db_conn, can):
+	with pytest.raises(InventoryError, match="negative"):
+		inv.adjust_item_to_count(db_conn, can.id, -1)
+	with pytest.raises(InventoryError, match="doesn't exist"):
+		inv.adjust_item_to_count(db_conn, 999, 5)
+
+
+def test_list_case_targets(db_conn, corn, can, linked_case):
+	inv.create_product(db_conn, HALF_CASE_BARCODE, "Corn half case (unlinked)", corn.id, units_per_scan=12)
+	beans = inv.create_category(db_conn, "Beans")
+	inv.create_product(db_conn, OTHER_BARCODE, "black beans", beans.id)
+	gone = inv.create_category(db_conn, "Old stuff")
+	inv.create_product(db_conn, "00012345678905", "Discontinued", gone.id)
+	inv.archive_category(db_conn, gone.id)
+	# Single items only (no linked or unlinked cases, nothing archived), alphabetical ignoring case.
+	assert [p.name for p in inv.list_case_targets(db_conn)] == ["black beans", "Corn 15oz"]
+
+
+def test_merging_categories_keeps_case_links(db_conn, corn, can, linked_case):
+	duplicate = inv.create_category(db_conn, "Corn")
+	inv.merge_categories(db_conn, corn.id, duplicate.id)
+	assert inv.get_product(db_conn, linked_case.id).contains_product_id == can.id
+	inv.add_stock(db_conn, linked_case.id)
+	assert inv.get_item_stock(db_conn, can.id) == 24

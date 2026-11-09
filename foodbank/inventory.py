@@ -63,6 +63,13 @@ class Product:
 	units_per_scan: int
 	is_custom: bool
 	created_at: str
+	contains_product_id: int | None = None
+
+	@property
+	def item_id(self) -> int:
+		"""The item this barcode counts toward: itself, or for a linked case, the item inside."""
+		return self.contains_product_id if self.contains_product_id is not None else self.id
+
 
 	@classmethod
 	def from_row(cls, row: sqlite3.Row) -> "Product":
@@ -74,6 +81,7 @@ class Product:
 			units_per_scan=row["units_per_scan"],
 			is_custom=bool(row["is_custom"]),
 			created_at=row["created_at"],
+			contains_product_id=row["contains_product_id"],
 		)
 
 
@@ -118,6 +126,17 @@ class StockLevel:
 	def is_low(self) -> bool:
 		"""At or below the warning level. A threshold of 0 means "never warn"."""
 		return self.low_stock_threshold > 0 and self.quantity <= self.low_stock_threshold
+
+@dataclass(frozen=True)
+class ItemStock:
+	product_id: int
+	name: str
+	barcode: str
+	category_id: int
+	category_name: str
+	quantity: int
+	case_sizes: str  # sizes of the cases linked to this item, e.g. "24, 12"; "" if none
+	archived: bool = False  # True when the item's category is archived
 
 
 # Transactions are always read with their category and product names attached.
@@ -278,6 +297,7 @@ def create_product(
 	category_id: int,
 	units_per_scan: int = 1,
 	is_custom: bool = False,
+	contains_product_id: int | None = None,
 ) -> Product:
 	code = _normalize_barcode(barcode)
 	name = _clean_name(name, "product")
@@ -290,14 +310,27 @@ def create_product(
 		)
 	if find_product_by_barcode(conn, code) is not None:
 		raise InventoryError(f"Barcode {code} is already registered to another item.")
+	if contains_product_id is not None:
+		_check_case_contents(conn, contains_product_id, category_id)
 
 	with atomic(conn):
 		cursor = conn.execute(
-			"INSERT INTO products (barcode, name, category_id, units_per_scan, is_custom, created_at) "
-			"VALUES (?, ?, ?, ?, ?, ?)",
-			(code, name, category_id, units_per_scan, is_custom, db.now()),
+			"INSERT INTO products (barcode, name, category_id, units_per_scan, is_custom, created_at, contains_product_id) "
+			"VALUES (?, ?, ?, ?, ?, ?, ?)",
+			(code, name, category_id, units_per_scan, is_custom, db.now(), contains_product_id),
 		)
 	return get_product(conn, cursor.lastrowid)
+
+
+def _check_case_contents(conn: sqlite3.Connection, item_id: int, category_id: int) -> Product:
+	"""Make sure a case in category_id is allowed to hold the given item."""
+	item = get_product(conn, item_id)  # raises if it doesn't exist
+	if item.contains_product_id is not None:
+		raise InventoryError(f'"{item.name}" is itself a case. Choose the single item it holds instead.')
+	if item.category_id != category_id:
+		raise InventoryError(f'A case must be in the same category as the item it holds ("{item.name}").')
+	return item
+
 
 
 def get_product(conn: sqlite3.Connection, product_id: int) -> Product:
@@ -319,19 +352,29 @@ def register_product(
 	name: str,
 	category_name: str,
 	units_per_scan: int = 1,
+	contains_product_id: int | None = None,
 ) -> Product:
-	"""Register a new barcode, creating its category first if no category has that name.
+	"""Register a new barcode.
+
+	Normally the category is looked up by name, and created (or restored from the
+	archive) if needed. A case that holds a registered item always goes in that
+	item's category, so category_name is ignored for it.
 
 	All or nothing: if the product can't be created, a category created for it is rolled back too.
 	"""
 	is_custom = barcodes.is_custom_code(_normalize_barcode(barcode))
 	with atomic(conn):
-		category = find_category_by_name(conn, category_name)
-		if category is None:
-			category = create_category(conn, category_name)
-		elif category.archived:
+		if contains_product_id is not None:
+			category = get_category(conn, get_product(conn, contains_product_id).category_id)
+		else:
+			category = find_category_by_name(conn, category_name)
+			if category is None:
+				category = create_category(conn, category_name)
+		if category.archived:
 			category = restore_category(conn, category.id)
-		return create_product(conn, barcode, name, category.id, units_per_scan, is_custom)
+		return create_product(
+			conn, barcode, name, category.id, units_per_scan, is_custom, contains_product_id
+		)
 
 
 # --- Stock movements --------------------------------------------------------------
@@ -489,3 +532,104 @@ def list_stock_levels(conn: sqlite3.Connection, include_archived: bool = False) 
 		for row in rows
 	]
 
+# --- Item stock ---------------------------------------------------------------------
+
+
+def list_case_targets(conn: sqlite3.Connection) -> list[Product]:
+	"""Items a case can be linked to: single items (not cases) in categories that aren't archived."""
+	rows = conn.execute(
+		"""
+		SELECT p.* FROM products p
+		JOIN categories c ON c.id = p.category_id
+		WHERE p.contains_product_id IS NULL AND p.units_per_scan = 1 AND c.archived = 0
+		ORDER BY p.name COLLATE NOCASE
+		"""
+	)
+	return [Product.from_row(row) for row in rows]
+
+
+def get_item_stock(conn: sqlite3.Connection, product_id: int) -> int:
+	"""Stock of the item this product counts toward, including every case linked to it."""
+	item_id = get_product(conn, product_id).item_id
+	row = conn.execute(
+		"""
+		SELECT COALESCE(SUM(t.quantity), 0)
+		FROM transactions t
+		JOIN products p ON p.id = t.product_id
+		WHERE t.voided = 0 AND (p.id = ? OR p.contains_product_id = ?)
+		""",
+		(item_id, item_id),
+	).fetchone()
+	return row[0]
+
+
+def list_item_stock(conn: sqlite3.Connection, include_archived: bool = False) -> list[ItemStock]:
+	"""Every item (linked cases are counted inside their item), alphabetically."""
+	rows = conn.execute(
+		"""
+		SELECT i.id AS product_id, i.name, i.barcode, i.category_id,
+			c.name AS category_name, c.archived,
+			COALESCE(SUM(t.quantity), 0) AS quantity,
+			(SELECT GROUP_CONCAT(cs.units_per_scan, ', ') FROM products cs
+				WHERE cs.contains_product_id = i.id) AS case_sizes
+		FROM products i
+		JOIN categories c ON c.id = i.category_id
+		LEFT JOIN products p ON p.id = i.id OR p.contains_product_id = i.id
+		LEFT JOIN transactions t ON t.product_id = p.id AND t.voided = 0
+		WHERE i.contains_product_id IS NULL AND (c.archived = 0 OR ?)
+		GROUP BY i.id
+		ORDER BY i.name COLLATE NOCASE
+		""",
+		(include_archived,),
+	)
+	return [
+		ItemStock(
+			product_id=row["product_id"],
+			name=row["name"],
+			barcode=row["barcode"],
+			category_id=row["category_id"],
+			category_name=row["category_name"],
+			quantity=row["quantity"],
+			case_sizes=row["case_sizes"] or "",
+			archived=bool(row["archived"]),
+		)
+		for row in rows
+	]
+
+
+def list_category_corrections(conn: sqlite3.Connection) -> dict[int, int]:
+	"""Net count corrections made for whole categories (not tied to an item), by category id.
+
+	Categories whose corrections add up to 0 are left out.
+	"""
+	rows = conn.execute(
+		"""
+		SELECT category_id, SUM(quantity) AS quantity
+		FROM transactions
+		WHERE product_id IS NULL AND voided = 0
+		GROUP BY category_id
+		HAVING SUM(quantity) <> 0
+		"""
+	)
+	return {row["category_id"]: row["quantity"] for row in rows}
+
+
+def adjust_item_to_count(
+	conn: sqlite3.Connection,
+	product_id: int,
+	actual_count: int,
+	note: str | None = None,
+) -> Transaction | None:
+	"""Set one item's stock to what's really on the shelf (in single items).
+
+	Passing a linked case corrects the item inside it. Returns None if the count was already right.
+	"""
+	if actual_count < 0:
+		raise InventoryError("A shelf count can't be negative.")
+	item = get_product(conn, get_product(conn, product_id).item_id)
+	note = _clean_note(note)
+	with atomic(conn):
+		difference = actual_count - get_item_stock(conn, item.id)
+		if difference == 0:
+			return None
+		return _insert_transaction(conn, item.category_id, item.id, difference, Reason.ADJUSTMENT, note)

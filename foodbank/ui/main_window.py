@@ -8,6 +8,8 @@ from PySide6.QtWidgets import QMainWindow, QTabWidget
 from foodbank import APP_NAME, __version__, paths
 from foodbank.ui.scan_screen import ScanScreen
 from foodbank.ui.stock_screen import StockScreen
+from foodbank.ui.items_screen import ItemsScreen
+
 
 
 class MainWindow(QMainWindow):
@@ -19,11 +21,13 @@ class MainWindow(QMainWindow):
 
 		self.scan_screen = ScanScreen(conn)
 		self.stock_screen = StockScreen(conn)
+		self.items_screen = ItemsScreen(conn)
 
 		self.tabs = QTabWidget()
 		self.tabs.setDocumentMode(True)
 		self.tabs.addTab(self.scan_screen, "Scan")
 		self.tabs.addTab(self.stock_screen, "Stock")
+		self.tabs.addTab(self.items_screen, "Items")
 		tab_bar = self.tabs.tabBar()
 		tab_bar.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # Clicking a tab must not steal the scanner's focus.
 		# Style sheets override fonts set with setFont(), so the font goes in the style sheet too.
@@ -32,6 +36,10 @@ class MainWindow(QMainWindow):
 
 		self.tabs.currentChanged.connect(self._tab_changed)
 		self.scan_screen.stock_changed.connect(lambda: self.stock_screen.refresh())
+		self.scan_screen.stock_changed.connect(lambda: self.items_screen.refresh())
+		self.items_screen.stock_changed.connect(lambda: self.stock_screen.refresh())
+
+
 		self.stock_screen.attention_count_changed.connect(self._show_attention_count)
 		self.stock_screen.refresh()  # sets the Stock tab's label right away
 
@@ -44,6 +52,9 @@ class MainWindow(QMainWindow):
 			self.scan_screen.focus_scan_box()
 		elif screen is self.stock_screen:
 			self.stock_screen.refresh()
+		elif screen is self.items_screen:
+			self.items_screen.refresh()
+
 
 	def _show_attention_count(self, count: int) -> None:
 		label = f"Stock ({count} low)" if count else "Stock"

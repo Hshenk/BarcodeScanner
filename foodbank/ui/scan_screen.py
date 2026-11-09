@@ -377,7 +377,10 @@ class ScanScreen(QWidget):
 		if product.units_per_scan > 1:
 			message += f" = {abs(transaction.quantity)} items"
 		stock = inv.get_stock(self.conn, product.category_id)
-		message += f"\n{transaction.category_name}: {stock} in stock"
+		item = inv.get_product(self.conn, product.item_id)
+		item_stock = inv.get_item_stock(self.conn, item.id)
+		message += f"\n{transaction.category_name}: {stock} in stock   ·   {item.name}: {item_stock}"
+		
 		if stock < 0:
 			message += "\nThat's below zero, so some items were probably never scanned in. A shelf count will fix it."
 			self.show_feedback(message, "warning")

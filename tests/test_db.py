@@ -174,3 +174,36 @@ def test_now_format():
 	stamp = db.now()
 	assert len(stamp) == len("2026-10-21 14:05:09")
 	assert datetime.fromisoformat(stamp)  # parses without error
+
+
+# --- migration 2 (guide 07a)
+
+
+def test_upgrading_a_version_1_database_keeps_its_data(data_dir, monkeypatch):
+    all_migrations = db.MIGRATIONS
+    monkeypatch.setattr(db, "MIGRATIONS", all_migrations[:1])
+    conn = db.open_database()
+    category_id = add_category(conn, "Canned corn")
+    conn.execute(
+        "INSERT INTO products (barcode, name, category_id, created_at) VALUES (?, ?, ?, ?)",
+        ("0036000291452", "Corn 15oz", category_id, db.now()),
+    )
+    conn.close()
+
+    monkeypatch.setattr(db, "MIGRATIONS", all_migrations)
+    conn = db.open_database()
+    row = conn.execute("SELECT name, contains_product_id FROM products").fetchone()
+    version = db.get_schema_version(conn)
+    conn.close()
+    assert version == len(all_migrations) >= 2
+    assert (row["name"], row["contains_product_id"]) == ("Corn 15oz", None)
+
+
+def test_case_link_must_point_at_an_existing_product(db_conn):
+    category_id = add_category(db_conn)
+    with pytest.raises(sqlite3.IntegrityError):
+        db_conn.execute(
+            "INSERT INTO products (barcode, name, category_id, created_at, contains_product_id) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("10036000291459", "Corn case", category_id, db.now(), 999),
+        )

@@ -156,6 +156,21 @@ def test_case_scan_mentions_total_items(screen, db_conn, corn, case):
 	assert "Added 2 × Corn case = 48 items" in screen.feedback_label.text()
 
 
+def test_feedback_shows_category_and_item_counts(screen, db_conn, corn, can):
+	inv.create_product(db_conn, UNREGISTERED_BARCODE, "Store brand corn", corn.id)
+	inv.add_stock(db_conn, can.id, count=5)
+	scan(screen, UNREGISTERED_BARCODE)
+	assert "Canned corn: 6 in stock   ·   Store brand corn: 1" in screen.feedback_label.text()
+
+
+def test_linked_case_feedback_shows_the_item_inside(screen, db_conn, corn, can):
+	inv.create_product(db_conn, CASE_BARCODE, "Corn case", corn.id, units_per_scan=24, contains_product_id=can.id)
+	inv.remove_stock(db_conn, can.id, count=4)
+	scan(screen, CASE_BARCODE)
+	assert "Added 1 × Corn case = 24 items" in screen.feedback_label.text()
+	assert "Canned corn: 20 in stock   ·   Corn 15oz: 20" in screen.feedback_label.text()
+
+
 # --- remove mode
 
 
