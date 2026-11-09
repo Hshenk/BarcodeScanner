@@ -112,6 +112,7 @@ class StockLevel:
 	name: str
 	low_stock_threshold: int
 	quantity: int
+	archived: bool = False
 
 	@property
 	def is_low(self) -> bool:
@@ -207,6 +208,66 @@ def list_categories(conn: sqlite3.Connection, include_archived: bool = False) ->
 	return [Category.from_row(row) for row in rows]
 
 
+def set_low_stock_threshold(conn: sqlite3.Connection, category_id: int, threshold: int) -> Category:
+	if threshold < 0:
+		raise InventoryError("The low-stock level can't be negative.")
+	get_category(conn, category_id)  # raises if it doesn't exist
+	with atomic(conn):
+		conn.execute("UPDATE categories SET low_stock_threshold = ? WHERE id = ?", (threshold, category_id))
+	return get_category(conn, category_id)
+
+
+def rename_category(conn: sqlite3.Connection, category_id: int, new_name: str) -> Category:
+	new_name = _clean_name(new_name, "category")
+	get_category(conn, category_id)
+	existing = find_category_by_name(conn, new_name)
+	if existing is not None and existing.id != category_id:
+		raise InventoryError(
+			f'A category named "{existing.name}" already exists. To combine the two, use Merge instead.'
+		)
+	with atomic(conn):
+		conn.execute("UPDATE categories SET name = ? WHERE id = ?", (new_name, category_id))
+	return get_category(conn, category_id)
+
+
+def archive_category(conn: sqlite3.Connection, category_id: int) -> Category:
+	"""Hide a category we no longer stock. Only allowed when its count is 0."""
+	category = get_category(conn, category_id)
+	stock = get_stock(conn, category_id)
+	if stock != 0:
+		raise InventoryError(
+			f'"{category.name}" still shows {stock} in stock. Correct the count to 0 first, then archive it.'
+		)
+	with atomic(conn):
+		conn.execute("UPDATE categories SET archived = 1 WHERE id = ?", (category_id,))
+	return get_category(conn, category_id)
+
+
+def restore_category(conn: sqlite3.Connection, category_id: int) -> Category:
+	get_category(conn, category_id)
+	with atomic(conn):
+		conn.execute("UPDATE categories SET archived = 0 WHERE id = ?", (category_id,))
+	return get_category(conn, category_id)
+
+
+def merge_categories(conn: sqlite3.Connection, source_id: int, target_id: int) -> Category:
+	"""Move every item and history entry from one category into another, then delete the empty one.
+
+	Returns the target category. The combined stock is the sum of both.
+	"""
+	if source_id == target_id:
+		raise InventoryError("A category can't be merged into itself.")
+	source = get_category(conn, source_id)
+	target = get_category(conn, target_id)
+	with atomic(conn):
+		conn.execute("UPDATE products SET category_id = ? WHERE category_id = ?", (target.id, source.id))
+		conn.execute("UPDATE transactions SET category_id = ? WHERE category_id = ?", (target.id, source.id))
+		conn.execute("DELETE FROM categories WHERE id = ?", (source.id,))
+		# Merging into an archived category means it's in use again.
+		conn.execute("UPDATE categories SET archived = 0 WHERE id = ?", (target.id,))
+	return get_category(conn, target.id)
+
+
 # --- Products ---------------------------------------------------------------------
 
 
@@ -268,6 +329,8 @@ def register_product(
 		category = find_category_by_name(conn, category_name)
 		if category is None:
 			category = create_category(conn, category_name)
+		elif category.archived:
+			category = restore_category(conn, category.id)
 		return create_product(conn, barcode, name, category.id, units_per_scan, is_custom)
 
 
@@ -318,7 +381,12 @@ def _record_product_movement(
 	product = get_product(conn, product_id)
 
 	quantity = sign * count * product.units_per_scan
-	return _insert_transaction(conn, product.category_id, product.id, quantity, reason, note)
+	with atomic(conn):
+		# An item from an archived category is being stocked again, so un-archive it.
+		conn.execute("UPDATE categories SET archived = 0 WHERE id = ?", (product.category_id,))
+		return _insert_transaction(conn, product.category_id, product.id, quantity, reason, note)
+
+
 
 
 def adjust_to_count(
@@ -400,8 +468,8 @@ def list_stock_levels(conn: sqlite3.Connection, include_archived: bool = False) 
 	"""Every category with its current stock, alphabetically. Categories with no stock show 0."""
 	rows = conn.execute(
 		"""
-		SELECT c.id AS category_id, c.name, c.low_stock_threshold,
-			COALESCE(SUM(t.quantity), 0) AS quantity
+		SELECT c.id AS category_id, c.name, c.low_stock_threshold, c.archived, COALESCE(SUM(t.quantity), 0) AS quantity
+
 		FROM categories c
 		LEFT JOIN transactions t ON t.category_id = c.id AND t.voided = 0
 		WHERE c.archived = 0 OR ?
@@ -416,6 +484,8 @@ def list_stock_levels(conn: sqlite3.Connection, include_archived: bool = False) 
 			name=row["name"],
 			low_stock_threshold=row["low_stock_threshold"],
 			quantity=row["quantity"],
+			archived=bool(row["archived"]),
 		)
 		for row in rows
 	]
+

@@ -1,11 +1,13 @@
-"""The main application window."""
+"""The main application window: Scan and Stock tabs."""
 
 import sqlite3
 
-from PySide6.QtWidgets import QMainWindow
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QMainWindow, QTabWidget
 
 from foodbank import APP_NAME, __version__, paths
 from foodbank.ui.scan_screen import ScanScreen
+from foodbank.ui.stock_screen import StockScreen
 
 
 class MainWindow(QMainWindow):
@@ -16,5 +18,33 @@ class MainWindow(QMainWindow):
 		self.resize(1100, 800)
 
 		self.scan_screen = ScanScreen(conn)
-		self.setCentralWidget(self.scan_screen)
+		self.stock_screen = StockScreen(conn)
+
+		self.tabs = QTabWidget()
+		self.tabs.setDocumentMode(True)
+		self.tabs.addTab(self.scan_screen, "Scan")
+		self.tabs.addTab(self.stock_screen, "Stock")
+		tab_bar = self.tabs.tabBar()
+		tab_bar.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # Clicking a tab must not steal the scanner's focus.
+		# Style sheets override fonts set with setFont(), so the font goes in the style sheet too.
+		tab_bar.setStyleSheet("QTabBar::tab { padding: 10px 32px; font-size: 16pt; font-weight: bold; }")
+		self.setCentralWidget(self.tabs)
+
+		self.tabs.currentChanged.connect(self._tab_changed)
+		self.scan_screen.stock_changed.connect(lambda: self.stock_screen.refresh())
+		self.stock_screen.attention_count_changed.connect(self._show_attention_count)
+		self.stock_screen.refresh()  # sets the Stock tab's label right away
+
 		self.statusBar().showMessage(f"Version {__version__}   ·   Data folder: {paths.data_dir()}")
+
+	def _tab_changed(self, index: int) -> None:
+		screen = self.tabs.widget(index)
+		if screen is self.scan_screen:
+			self.scan_screen.refresh_recent()  # counts may have been corrected on the Stock tab
+			self.scan_screen.focus_scan_box()
+		elif screen is self.stock_screen:
+			self.stock_screen.refresh()
+
+	def _show_attention_count(self, count: int) -> None:
+		label = f"Stock ({count} low)" if count else "Stock"
+		self.tabs.setTabText(self.tabs.indexOf(self.stock_screen), label)

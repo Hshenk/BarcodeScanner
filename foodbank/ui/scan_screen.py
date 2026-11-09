@@ -119,6 +119,9 @@ class ScanBox(QLineEdit):
 
 
 class ScanScreen(QWidget):
+	# Emitted whenever this screen changes stock (a scan is recorded or undone).
+	stock_changed = Signal()
+
 	def __init__(self, conn: sqlite3.Connection, parent: QWidget | None = None) -> None:
 		super().__init__(parent)
 		self.conn = conn
@@ -367,6 +370,7 @@ class ScanScreen(QWidget):
 		self.last_category_id = product.category_id
 		self.set_count(1)
 		self.refresh_recent()
+		self.stock_changed.emit()
 
 		verb = "Added" if self.mode is Mode.ADD else "Removed"
 		message = f"{intro}{verb} {count} × {product.name}"
@@ -406,6 +410,7 @@ class ScanScreen(QWidget):
 		log.info("Undid transaction %d", transaction.id)
 		self.last_transaction_id = None
 		self.refresh_recent()
+		self.stock_changed.emit()
 		stock = inv.get_stock(self.conn, transaction.category_id)
 		self.show_feedback(f"Undone: {summarize(transaction)}\n{transaction.category_name}: {stock} in stock", "info")
 

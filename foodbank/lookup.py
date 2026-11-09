@@ -29,7 +29,7 @@ def lookup_product_name(barcode: str, timeout: float = TIMEOUT_SECONDS) -> str |
 		with urllib.request.urlopen(request, timeout=timeout) as response:
 			data = json.load(response)
 	except (OSError, ValueError, http.client.HTTPException) as error:
-		log.info("Name lockup for %s failed: %s", barcode, error)
+		log.info("Name lookup for %s failed: %s", barcode, error)
 		return None
 
 	name = name_from_response(data)
