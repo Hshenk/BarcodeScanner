@@ -193,3 +193,55 @@ def test_double_click_opens_correct_count(screen, answer_int):
 	select(screen, "Store brand corn")
 	screen.table.itemDoubleClicked.emit(screen.table.item(2, 0))
 	assert len(asked) == 1
+
+
+# --- Edit item and Show history (guide 07b)
+
+
+def test_edit_and_history_buttons_need_an_item_row(screen):
+	assert not screen.edit_button.isEnabled()
+	assert not screen.history_button.isEnabled()
+	select(screen, CORRECTIONS_TEXT)
+	assert not screen.edit_button.isEnabled()
+	select(screen, "Corn 15oz")
+	assert screen.edit_button.isEnabled()
+	assert screen.history_button.isEnabled()
+
+
+def test_edit_item_saves_and_refreshes(screen, db_conn, stock, monkeypatch):
+	opened = []
+	changes = []
+	screen.stock_changed.connect(lambda: changes.append(True))
+
+	def fake_editor(product_id):
+		opened.append(product_id)
+		inv.update_product(db_conn, product_id, "Store brand sweet corn", "Beans", 1, None)
+		return True
+
+	monkeypatch.setattr(screen, "_open_editor", fake_editor)
+	select(screen, "Store brand corn")
+	screen.edit_button.click()
+
+	assert opened == [stock["store"].id]
+	assert screen.status_label.text() == 'Saved changes to "Store brand sweet corn".'
+	assert ["Store brand sweet corn", "Beans"] in [row[:2] for row in rows(screen)]
+	assert screen.selected_item().name == "Store brand sweet corn"
+	assert changes == [True]
+
+
+def test_cancelled_edit_does_nothing(screen, monkeypatch):
+	changes = []
+	screen.stock_changed.connect(lambda: changes.append(True))
+	monkeypatch.setattr(screen, "_open_editor", lambda product_id: False)
+	select(screen, "Corn 15oz")
+	screen.edit_item()
+	assert screen.status_label.text() == ""
+	assert changes == []
+
+
+def test_show_history_asks_for_the_selected_item(screen, stock):
+	requests = []
+	screen.history_requested.connect(lambda product_id, name: requests.append((product_id, name)))
+	select(screen, "Corn 15oz")
+	screen.history_button.click()
+	assert requests == [(stock["can"].id, "Corn 15oz")]

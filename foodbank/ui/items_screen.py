@@ -24,6 +24,8 @@ from PySide6.QtWidgets import (
 from foodbank import inventory as inv
 from foodbank.inventory import InventoryError, ItemStock
 from foodbank.ui.common import GREEN, RED, set_font
+from foodbank.ui.edit_item_dialog import EditItemDialog
+
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +53,11 @@ class Row:
 class ItemsScreen(QWidget):
 	# Emitted when this screen changes stock (a count correction).
 	stock_changed = Signal()
+	# Emitted when this screen changes stock (a count correction or an item edit).
+	stock_changed = Signal()
+	# Emitted to ask the main window to show one item's history: (product id, item name).
+	history_requested = Signal(int, str)
+
 
 	def __init__(self, conn: sqlite3.Connection, parent: QWidget | None = None) -> None:
 		super().__init__(parent)
@@ -94,16 +101,26 @@ class ItemsScreen(QWidget):
 		self.count_button.setMinimumHeight(48)
 		set_font(self.count_button, 14)
 		self.count_button.clicked.connect(self.correct_count)
+		self.edit_button = QPushButton("Edit item…")
+		self.history_button = QPushButton("Show history")
+		for button in (self.edit_button, self.history_button):
+			button.setMinimumHeight(48)
+			set_font(button, 14)
+		self.edit_button.clicked.connect(self.edit_item)
+		self.history_button.clicked.connect(self.show_history)
 		help_text = QLabel(
 			"Cases linked to an item count toward that item: scanning a case of 24 adds 24.\n\n"
 			"Count corrections made for a whole category on the Stock tab appear on their own "
 			"gray line, because they don't belong to any one item."
 		)
+
 		help_text.setWordWrap(True)
 		help_text.setStyleSheet("color: #555;")
 		help_text.setMaximumWidth(260)
 		actions = QVBoxLayout()
 		actions.addWidget(self.count_button)
+		actions.addWidget(self.edit_button)
+		actions.addWidget(self.history_button)
 		actions.addSpacing(12)
 		actions.addWidget(help_text)
 		actions.addStretch()
@@ -198,7 +215,10 @@ class ItemsScreen(QWidget):
 
 	def _update_buttons(self) -> None:
 		# Corrections rows can be selected, but there's nothing to do with them.
-		self.count_button.setEnabled(self.selected_item() is not None)
+		has_item = self.selected_item() is not None
+		for button in (self.count_button, self.edit_button, self.history_button):
+			button.setEnabled(has_item)
+
 
 	def _show_status(self, message: str, color: str) -> None:
 		self.status_label.setText(message)
@@ -235,8 +255,31 @@ class ItemsScreen(QWidget):
 		if change is not None:
 			self.stock_changed.emit()
 
+	def edit_item(self) -> None:
+		item = self.selected_item()
+		if item is None:
+			return
+		if not self._open_editor(item.product_id):
+			return
+		product = inv.get_product(self.conn, item.product_id)
+		self._show_status(f'Saved changes to "{product.name}".', GREEN)
+		self.refresh(select_product_id=item.product_id)
+		self.stock_changed.emit()
+
+	def show_history(self) -> None:
+		item = self.selected_item()
+		if item is not None:
+			self.history_requested.emit(item.product_id, item.name)
+
+
 	# --- Dialogs (small methods, so tests can replace them) ---------------------------
 
 	def _ask_int(self, title: str, label: str, value: int, minimum: int, maximum: int) -> int | None:
 		number, ok = QInputDialog.getInt(self, title, label, value, minimum, maximum)
 		return number if ok else None
+
+	def _open_editor(self, product_id: int) -> bool:
+		dialog = EditItemDialog(self.conn, product_id, parent=self)
+		dialog.exec()
+		return dialog.changed
+

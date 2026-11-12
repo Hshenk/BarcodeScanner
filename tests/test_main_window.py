@@ -3,6 +3,7 @@ from PySide6.QtCore import Qt
 
 from foodbank import inventory as inv
 from foodbank.ui import sounds
+from foodbank.ui.history_screen import HistoryScreen
 from foodbank.ui.items_screen import ItemsScreen
 from foodbank.ui.main_window import MainWindow
 from foodbank.ui.scan_screen import Mode, ScanScreen
@@ -42,6 +43,7 @@ def test_has_scan_stock_and_items_tabs(window):
 	assert isinstance(window.tabs.widget(0), ScanScreen)
 	assert isinstance(window.tabs.widget(1), StockScreen)
 	assert isinstance(window.tabs.widget(2), ItemsScreen)
+	assert isinstance(window.tabs.widget(3), HistoryScreen)
 	assert window.tabs.currentWidget() is window.scan_screen
 	assert window.tabs.tabBar().focusPolicy() == Qt.FocusPolicy.NoFocus
 	assert "Data folder" in window.statusBar().currentMessage()
@@ -49,7 +51,7 @@ def test_has_scan_stock_and_items_tabs(window):
 
 def test_stock_tab_label_shows_low_count_from_the_start(qapp, db_conn, corn):
 	window = MainWindow(db_conn)  # corn: 0 in stock, warns at 5
-	assert tab_labels(window) == ["Scan", "Stock (1 low)", "Items"]
+	assert tab_labels(window) == ["Scan", "Stock (1 low)", "Items", "History"]
 
 
 def test_stock_tab_label_follows_scans(db_conn, corn, can, window):
@@ -105,3 +107,35 @@ def test_item_count_correction_updates_the_stock_tab_label(db_conn, corn, can, w
 	window.items_screen.table.selectRow(0)
 	window.items_screen.correct_count()
 	assert tab_labels(window)[1] == "Stock"
+
+
+# --- History tab (guide 07b)
+
+
+def test_show_history_from_the_items_tab(window, db_conn, corn, can):
+	inv.add_stock(db_conn, can.id, count=2)
+	window.items_screen.refresh()
+	window.items_screen.table.selectRow(0)
+	window.items_screen.show_history()
+	assert window.tabs.currentWidget() is window.history_screen
+	assert window.history_screen.item_filter == (can.id, "Corn 15oz")
+	assert window.history_screen.table.rowCount() == 1
+
+
+def test_switching_to_history_refreshes_it(window, db_conn, corn, can):
+	inv.add_stock(db_conn, can.id)
+	window.tabs.setCurrentWidget(window.history_screen)
+	assert window.history_screen.table.rowCount() == 1
+
+
+def test_undo_in_history_updates_stock_and_items(db_conn, corn, can, window, monkeypatch):
+	inv.add_stock(db_conn, can.id, count=6)
+	window.tabs.setCurrentWidget(window.history_screen)
+	window.stock_screen.refresh()
+	window.items_screen.refresh()
+	assert tab_labels(window)[1] == "Stock"
+	monkeypatch.setattr(window.history_screen, "_confirm", lambda title, text: True)
+	window.history_screen.table.selectRow(0)
+	window.history_screen.toggle_undone()
+	assert tab_labels(window)[1] == "Stock (1 low)"
+	assert window.items_screen.table.item(0, 2).text() == "0"

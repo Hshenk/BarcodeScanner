@@ -138,6 +138,24 @@ class ItemStock:
 	case_sizes: str  # sizes of the cases linked to this item, e.g. "24, 12"; "" if none
 	archived: bool = False  # True when the item's category is archived
 
+@dataclass(frozen=True)
+class TransactionFilter:
+	"""Which entries the History tab asks for. Every field is optional."""
+
+	since: str | None = None  # "YYYY-MM-DD": only entries from this day onward
+	category_id: int | None = None
+	reason: Reason | None = None
+	item_id: int | None = None  # an item's own entries plus those of barcodes linked to it
+	search: str = ""  # matched against item name, category name and note
+	include_voided: bool = True
+
+
+@dataclass(frozen=True)
+class TransactionSummary:
+	count: int  # entries matching the filter (including undone ones, if they're included)
+	added: int  # total of positive entries that haven't been undone
+	removed: int  # total of negative entries that haven't been undone, as a positive number
+
 
 # Transactions are always read with their category and product names attached.
 _TRANSACTION_SELECT = """
@@ -377,6 +395,80 @@ def register_product(
 		)
 
 
+def list_linked_products(conn: sqlite3.Connection, item_id: int) -> list[Product]:
+	"""Barcodes that count toward this item (its linked cases and second barcodes)."""
+	rows = conn.execute(
+		"SELECT * FROM products WHERE contains_product_id = ? ORDER BY name COLLATE NOCASE",
+		(item_id,),
+	)
+	return [Product.from_row(row) for row in rows]
+
+
+def update_product(
+	conn: sqlite3.Connection,
+	product_id: int,
+	name: str,
+	category_name: str,
+	units_per_scan: int,
+	contains_product_id: int | None = None,
+) -> Product:
+	"""Save edits to a registered barcode.
+
+	- Moving to another category takes its history, and any barcodes linked to it, along.
+	- A barcode that counts toward another item always goes in that item's category,
+	  so category_name is ignored for it.
+	- Changing units_per_scan only affects future scans.
+	"""
+	product = get_product(conn, product_id)
+	name = _clean_name(name, "product")
+	if units_per_scan < 1:
+		raise InventoryError("Items per scan must be at least 1.")
+
+	with atomic(conn):
+		if contains_product_id is not None:
+			if contains_product_id == product.id:
+				raise InventoryError("A barcode can't count toward itself.")
+			if list_linked_products(conn, product.id):
+				raise InventoryError(
+					f'Other barcodes count toward "{product.name}", so it can\'t count toward another item.'
+				)
+			item = get_product(conn, contains_product_id)
+			if item.contains_product_id is not None:
+				raise InventoryError(f'"{item.name}" counts toward another item itself. Choose that item instead.')
+			category = get_category(conn, item.category_id)
+		else:
+			category = _category_for_name(conn, category_name)
+		if category.archived:
+			category = restore_category(conn, category.id)
+
+		if category.id != product.category_id:
+			_move_to_category(conn, product.id, category.id)
+		conn.execute(
+			"UPDATE products SET name = ?, units_per_scan = ?, contains_product_id = ? WHERE id = ?",
+			(name, units_per_scan, contains_product_id, product.id),
+		)
+	return get_product(conn, product.id)
+
+
+def _category_for_name(conn: sqlite3.Connection, name: str) -> Category:
+	"""The category with this name, created if there isn't one yet."""
+	category = find_category_by_name(conn, name)
+	return category if category is not None else create_category(conn, name)
+
+
+def _move_to_category(conn: sqlite3.Connection, product_id: int, category_id: int) -> None:
+	"""Move a barcode, the barcodes linked to it, and all of their entries to another category."""
+	conn.execute(
+		"UPDATE transactions SET category_id = ? WHERE product_id IN "
+		"(SELECT id FROM products WHERE id = ? OR contains_product_id = ?)",
+		(category_id, product_id, product_id),
+	)
+	conn.execute(
+		"UPDATE products SET category_id = ? WHERE id = ? OR contains_product_id = ?",
+		(category_id, product_id, product_id),
+	)
+
+
 # --- Stock movements --------------------------------------------------------------
 
 
@@ -482,6 +574,14 @@ def void_transaction(conn: sqlite3.Connection, transaction_id: int) -> Transacti
 		conn.execute("UPDATE transactions SET voided = 1 WHERE id = ?", (transaction_id,))
 	return get_transaction(conn, transaction_id)
 
+def restore_transaction(conn: sqlite3.Connection, transaction_id: int) -> Transaction:
+	"""Bring back an entry that was undone."""
+	transaction = get_transaction(conn, transaction_id)
+	if not transaction.voided:
+		raise InventoryError("That entry hasn't been undone.")
+	with atomic(conn):
+		conn.execute("UPDATE transactions SET voided = 0 WHERE id = ?", (transaction_id,))
+	return get_transaction(conn, transaction_id)
 
 def get_transaction(conn: sqlite3.Connection, transaction_id: int) -> Transaction:
 	row = conn.execute(_TRANSACTION_SELECT + " WHERE t.id = ?", (transaction_id,)).fetchone()
@@ -633,3 +733,70 @@ def adjust_item_to_count(
 		if difference == 0:
 			return None
 		return _insert_transaction(conn, item.category_id, item.id, difference, Reason.ADJUSTMENT, note)
+
+# --- History ------------------------------------------------------------------------
+
+
+def list_transactions(
+	conn: sqlite3.Connection,
+	filters: TransactionFilter = TransactionFilter(),
+	limit: int = 500,
+) -> list[Transaction]:
+	"""Entries matching the filters, newest first."""
+	where, params = _filter_sql(filters)
+	rows = conn.execute(_TRANSACTION_SELECT + where + " ORDER BY t.id DESC LIMIT ?", (*params, limit))
+	return [Transaction.from_row(row) for row in rows]
+
+
+def summarize_transactions(
+	conn: sqlite3.Connection,
+	filters: TransactionFilter = TransactionFilter(),
+) -> TransactionSummary:
+	"""How many entries match the filters, and how much they added and removed in total."""
+	where, params = _filter_sql(filters)
+	row = conn.execute(
+		"""
+		SELECT COUNT(*) AS count,
+			COALESCE(SUM(CASE WHEN t.voided = 0 AND t.quantity > 0 THEN t.quantity END), 0) AS added,
+			COALESCE(SUM(CASE WHEN t.voided = 0 AND t.quantity < 0 THEN -t.quantity END), 0) AS removed
+		FROM transactions t
+		JOIN categories c ON c.id = t.category_id
+		LEFT JOIN products p ON p.id = t.product_id
+		"""
+		+ where,
+		params,
+	).fetchone()
+	return TransactionSummary(count=row["count"], added=row["added"], removed=row["removed"])
+
+
+def _filter_sql(filters: TransactionFilter) -> tuple[str, list]:
+	"""The WHERE clause and its ? parameters for a TransactionFilter.
+
+	Only constant SQL fragments are joined into the string; every value is a parameter.
+	"""
+	clauses: list[str] = []
+	params: list = []
+	if filters.since is not None:
+		clauses.append("t.timestamp >= ?")
+		params.append(filters.since)
+	if filters.category_id is not None:
+		clauses.append("t.category_id = ?")
+		params.append(filters.category_id)
+	if filters.reason is not None:
+		clauses.append("t.reason = ?")
+		params.append(_to_reason(filters.reason).value)
+	if filters.item_id is not None:
+		clauses.append("(p.id = ? OR p.contains_product_id = ?)")
+		params += [filters.item_id, filters.item_id]
+	search = filters.search.strip().lower()
+	if search:
+		clauses.append(
+			"(instr(lower(COALESCE(p.name, '')), ?) > 0"
+			" OR instr(lower(c.name), ?) > 0"
+			" OR instr(lower(COALESCE(t.note, '')), ?) > 0)"
+		)
+		params += [search, search, search]
+	if not filters.include_voided:
+		clauses.append("t.voided = 0")
+	where = " WHERE " + " AND ".join(clauses) if clauses else ""
+	return where, params

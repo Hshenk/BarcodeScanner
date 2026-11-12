@@ -826,3 +826,271 @@ def test_merging_categories_keeps_case_links(db_conn, corn, can, linked_case):
 	assert inv.get_product(db_conn, linked_case.id).contains_product_id == can.id
 	inv.add_stock(db_conn, linked_case.id)
 	assert inv.get_item_stock(db_conn, can.id) == 24
+
+
+# --- bringing back undone entries (guide 07b)
+
+
+def test_restore_transaction(db_conn, corn, can):
+	t = inv.add_stock(db_conn, can.id, count=5)
+	inv.void_transaction(db_conn, t.id)
+	restored = inv.restore_transaction(db_conn, t.id)
+	assert restored.voided is False
+	assert inv.get_stock(db_conn, corn.id) == 5
+
+
+def test_restore_entry_that_was_not_undone_is_rejected(db_conn, can):
+	t = inv.add_stock(db_conn, can.id)
+	with pytest.raises(InventoryError, match="hasn't been undone"):
+		inv.restore_transaction(db_conn, t.id)
+
+
+def test_restore_missing_entry_raises(db_conn):
+	with pytest.raises(InventoryError, match="doesn't exist"):
+		inv.restore_transaction(db_conn, 999)
+
+
+# --- history queries (guide 07b)
+
+
+def set_timestamp(conn, transaction, timestamp):
+	conn.execute("UPDATE transactions SET timestamp = ? WHERE id = ?", (timestamp, transaction.id))
+
+
+@pytest.fixture
+def history(db_conn, corn, can, linked_case):
+	"""A small mixed history across two categories and several dates.
+
+	(newest first)  #6 beans  -2 distributed  2026-11-09   "for the Garcia family" note
+	                #5 corn   adjustment +1   2026-11-09   (whole category)
+	                #4 can    -3 discarded    2026-11-08   (undone)
+	                #3 can    -4 distributed  2026-11-01
+	                #2 case   +24 donation    2026-10-15
+	                #1 beans  +10 donation    2025-12-24   "Christmas drive"
+	"""
+	beans = inv.create_category(db_conn, "Beans")
+	black = inv.create_product(db_conn, OTHER_BARCODE, "Black beans", beans.id)
+	entries = [
+		(inv.add_stock(db_conn, black.id, count=10, note="Christmas drive"), "2025-12-24 10:00:00"),
+		(inv.add_stock(db_conn, linked_case.id), "2026-10-15 09:30:00"),
+		(inv.remove_stock(db_conn, can.id, count=4), "2026-11-01 13:00:00"),
+		(inv.remove_stock(db_conn, can.id, count=3, reason=Reason.DISCARDED), "2026-11-08 16:45:00"),
+	]
+	inv.void_transaction(db_conn, entries[3][0].id)
+	entries.append((inv.adjust_to_count(db_conn, corn.id, 21), "2026-11-09 08:00:00"))  # 20 -> 21
+	entries.append((inv.remove_stock(db_conn, black.id, count=2, note="for the Garcia family"), "2026-11-09 11:15:00"))
+	for transaction, timestamp in entries:
+		set_timestamp(db_conn, transaction, timestamp)
+	return {"beans": beans, "black": black, "ids": [t.id for t, _ in entries]}
+
+
+def ids(transactions):
+	return [t.id for t in transactions]
+
+
+def test_list_transactions_newest_first(db_conn, history):
+	assert ids(inv.list_transactions(db_conn)) == history["ids"][::-1]
+
+
+def test_list_transactions_limit(db_conn, history):
+	assert ids(inv.list_transactions(db_conn, limit=2)) == history["ids"][:-3:-1]
+
+
+@pytest.mark.parametrize(
+	"filters, expected_positions",
+	[
+		(inv.TransactionFilter(since="2026-11-08"), [6, 5, 4]),
+		(inv.TransactionFilter(since="2026-11-09"), [6, 5]),
+		(inv.TransactionFilter(reason=Reason.DONATION), [2, 1]),
+		(inv.TransactionFilter(reason="distributed"), [6, 3]),
+		(inv.TransactionFilter(include_voided=False), [6, 5, 3, 2, 1]),
+		(inv.TransactionFilter(search="CHRISTMAS"), [1]),  # note text, any case
+		(inv.TransactionFilter(search="black"), [6, 1]),  # item name
+		(inv.TransactionFilter(search="canned"), [5, 4, 3, 2]),  # category name, including the correction
+		(inv.TransactionFilter(search="  garcia "), [6]),
+		(inv.TransactionFilter(search="50%"), []),  # % is matched literally, not as a wildcard
+		(inv.TransactionFilter(since="2026-11-01", reason=Reason.DISTRIBUTED, include_voided=False), [6, 3]),
+	],
+)
+def test_list_transactions_filters(db_conn, history, filters, expected_positions):
+	expected = [history["ids"][position - 1] for position in expected_positions]
+	assert ids(inv.list_transactions(db_conn, filters)) == expected
+
+
+def test_filter_by_category(db_conn, history):
+	beans_only = inv.TransactionFilter(category_id=history["beans"].id)
+	assert ids(inv.list_transactions(db_conn, beans_only)) == [history["ids"][5], history["ids"][0]]
+
+
+def test_filter_by_item_includes_its_linked_cases_and_item_corrections(db_conn, history, can):
+	correction = inv.adjust_item_to_count(db_conn, can.id, 30)
+	item_only = inv.TransactionFilter(item_id=can.id)
+	expected = [correction.id, history["ids"][3], history["ids"][2], history["ids"][1]]
+	assert ids(inv.list_transactions(db_conn, item_only)) == expected  # not the whole-category correction
+
+
+def test_summarize_transactions(db_conn, history):
+	summary = inv.summarize_transactions(db_conn)
+	assert summary == inv.TransactionSummary(count=6, added=35, removed=6)  # +10 +24 +1; -4 -2 (the -3 is undone)
+
+
+def test_summarize_with_filters(db_conn, history):
+	assert inv.summarize_transactions(db_conn, inv.TransactionFilter(since="2026-11-08")) == inv.TransactionSummary(3, 1, 2)
+	assert inv.summarize_transactions(db_conn, inv.TransactionFilter(include_voided=False)).count == 5
+	assert inv.summarize_transactions(db_conn, inv.TransactionFilter(search="nothing like this")) == inv.TransactionSummary(0, 0, 0)
+
+
+# --- editing registered items (guide 07b)
+
+
+def edit(conn, product, **changes):
+	"""update_product() with every field defaulting to its current value."""
+	current = inv.get_product(conn, product.id)
+	fields = {
+		"name": current.name,
+		"category_name": inv.get_category(conn, current.category_id).name,
+		"units_per_scan": current.units_per_scan,
+		"contains_product_id": current.contains_product_id,
+	}
+	fields.update(changes)
+	return inv.update_product(conn, product.id, **fields)
+
+
+def test_list_linked_products(db_conn, corn, can, linked_case):
+	half = inv.create_product(db_conn, HALF_CASE_BARCODE, "a half case", corn.id, units_per_scan=12, contains_product_id=can.id)
+	assert inv.list_linked_products(db_conn, can.id) == [half, linked_case]
+	assert inv.list_linked_products(db_conn, linked_case.id) == []
+
+
+def test_rename_product(db_conn, can):
+	assert edit(db_conn, can, name="  Sweet   corn ").name == "Sweet corn"
+
+
+def test_rename_to_blank_is_rejected(db_conn, can):
+	with pytest.raises(InventoryError, match="enter a product name"):
+		edit(db_conn, can, name="  ")
+
+
+def test_change_units_per_scan_only_affects_future_scans(db_conn, corn, case):
+	inv.add_stock(db_conn, case.id)  # +24
+	edit(db_conn, case, units_per_scan=12)
+	inv.add_stock(db_conn, case.id)  # +12
+	assert inv.get_stock(db_conn, corn.id) == 36
+
+
+def test_units_per_scan_must_be_positive_when_editing(db_conn, can):
+	with pytest.raises(InventoryError, match="at least 1"):
+		edit(db_conn, can, units_per_scan=0)
+
+
+def test_move_item_takes_history_and_linked_cases_along(db_conn, corn, can, linked_case):
+	beans = inv.create_category(db_conn, "Beans")
+	inv.add_stock(db_conn, linked_case.id)  # +24
+	inv.remove_stock(db_conn, can.id, count=4)
+	inv.adjust_to_count(db_conn, corn.id, 19)  # 20 -> 19: a whole-category correction of -1, which stays in corn
+
+	moved = edit(db_conn, can, category_name="beans")
+
+	assert moved.category_id == beans.id
+	assert inv.get_product(db_conn, linked_case.id).category_id == beans.id
+	assert inv.get_stock(db_conn, beans.id) == 20
+	assert inv.get_stock(db_conn, corn.id) == -1
+	assert inv.list_category_corrections(db_conn) == {corn.id: -1}
+	for t in inv.list_recent_transactions(db_conn):
+		if t.product_id is not None:
+			assert t.category_id == beans.id  # every entry still matches its product's category
+
+
+def test_move_to_a_new_category_creates_it(db_conn, can):
+	moved = edit(db_conn, can, category_name="Canned vegetables")
+	assert inv.get_category(db_conn, moved.category_id).name == "Canned vegetables"
+
+
+def test_move_to_an_archived_category_restores_it(db_conn, can):
+	old = inv.create_category(db_conn, "Old")
+	inv.archive_category(db_conn, old.id)
+	edit(db_conn, can, category_name="old")
+	assert inv.get_category(db_conn, old.id).archived is False
+
+
+def test_move_to_blank_category_is_rejected(db_conn, can):
+	with pytest.raises(InventoryError, match="enter a category name"):
+		edit(db_conn, can, category_name=" ")
+
+
+def test_link_an_unlinked_case_counts_its_past_scans_toward_the_item(db_conn, can, case):
+	inv.add_stock(db_conn, case.id)  # +24 recorded while unlinked
+	inv.remove_stock(db_conn, can.id, count=5)
+	assert inv.get_item_stock(db_conn, can.id) == -5
+
+	edit(db_conn, case, contains_product_id=can.id)
+
+	assert inv.get_item_stock(db_conn, can.id) == 19
+	assert [i.name for i in inv.list_item_stock(db_conn)] == ["Corn 15oz"]
+
+
+def test_link_moves_the_barcode_and_its_history_to_the_items_category(db_conn, corn, can):
+	beans = inv.create_category(db_conn, "Beans")
+	stray = inv.create_product(db_conn, OTHER_BARCODE, "Corn (mis-filed)", beans.id)
+	inv.add_stock(db_conn, stray.id, count=3)
+
+	linked = edit(db_conn, stray, contains_product_id=can.id, category_name="ignored")
+
+	assert linked.category_id == corn.id
+	assert inv.get_stock(db_conn, corn.id) == 3
+	assert inv.get_stock(db_conn, beans.id) == 0
+	assert inv.find_category_by_name(db_conn, "ignored") is None
+
+
+def test_second_barcode_for_the_same_item(db_conn, corn, can):
+	other = inv.create_product(db_conn, OTHER_BARCODE, "Corn, new packaging", corn.id)
+	edit(db_conn, other, contains_product_id=can.id)  # 1 per scan
+	inv.add_stock(db_conn, can.id, count=2)
+	inv.add_stock(db_conn, other.id, count=3)
+	assert inv.get_item_stock(db_conn, can.id) == 5
+
+
+def test_unlink_a_case(db_conn, can, linked_case):
+	inv.add_stock(db_conn, linked_case.id)
+	unlinked = edit(db_conn, linked_case, contains_product_id=None)
+	assert unlinked.contains_product_id is None
+	assert inv.get_item_stock(db_conn, linked_case.id) == 24
+	assert inv.get_item_stock(db_conn, can.id) == 0
+
+
+def test_cannot_link_to_itself(db_conn, can):
+	with pytest.raises(InventoryError, match="toward itself"):
+		edit(db_conn, can, contains_product_id=can.id)
+
+
+def test_cannot_link_an_item_that_others_count_toward(db_conn, corn, can, linked_case):
+	other = inv.create_product(db_conn, OTHER_BARCODE, "Other corn", corn.id)
+	with pytest.raises(InventoryError, match="Other barcodes count toward"):
+		edit(db_conn, can, contains_product_id=other.id)
+
+
+def test_cannot_link_to_a_linked_barcode(db_conn, corn, linked_case):
+	other = inv.create_product(db_conn, OTHER_BARCODE, "Other corn", corn.id)
+	with pytest.raises(InventoryError, match="counts toward another item itself"):
+		edit(db_conn, other, contains_product_id=linked_case.id)
+
+
+def test_failed_edit_changes_nothing(db_conn, corn, can, linked_case):
+	with pytest.raises(InventoryError):
+		edit(db_conn, can, name="Renamed", category_name="Brand new", contains_product_id=can.id)
+	assert inv.get_product(db_conn, can.id) == can
+	assert inv.find_category_by_name(db_conn, "Brand new") is None
+
+
+def test_failed_edit_after_creating_a_category_rolls_it_back(db_conn, can, monkeypatch):
+	original = inv._move_to_category
+
+	def broken_move(*args):
+		original(*args)
+		raise RuntimeError("disk full")
+
+	monkeypatch.setattr(inv, "_move_to_category", broken_move)
+	with pytest.raises(RuntimeError):
+		edit(db_conn, can, category_name="Brand new")
+	assert inv.find_category_by_name(db_conn, "Brand new") is None
+	assert inv.get_product(db_conn, can.id) == can

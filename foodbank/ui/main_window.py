@@ -9,6 +9,7 @@ from foodbank import APP_NAME, __version__, paths
 from foodbank.ui.scan_screen import ScanScreen
 from foodbank.ui.stock_screen import StockScreen
 from foodbank.ui.items_screen import ItemsScreen
+from foodbank.ui.history_screen import HistoryScreen
 
 
 
@@ -22,12 +23,14 @@ class MainWindow(QMainWindow):
 		self.scan_screen = ScanScreen(conn)
 		self.stock_screen = StockScreen(conn)
 		self.items_screen = ItemsScreen(conn)
+		self.history_screen = HistoryScreen(conn)
 
 		self.tabs = QTabWidget()
 		self.tabs.setDocumentMode(True)
 		self.tabs.addTab(self.scan_screen, "Scan")
 		self.tabs.addTab(self.stock_screen, "Stock")
 		self.tabs.addTab(self.items_screen, "Items")
+		self.tabs.addTab(self.history_screen, "History")
 		tab_bar = self.tabs.tabBar()
 		tab_bar.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # Clicking a tab must not steal the scanner's focus.
 		# Style sheets override fonts set with setFont(), so the font goes in the style sheet too.
@@ -38,6 +41,10 @@ class MainWindow(QMainWindow):
 		self.scan_screen.stock_changed.connect(lambda: self.stock_screen.refresh())
 		self.scan_screen.stock_changed.connect(lambda: self.items_screen.refresh())
 		self.items_screen.stock_changed.connect(lambda: self.stock_screen.refresh())
+		self.history_screen.stock_changed.connect(lambda: self.stock_screen.refresh())
+		self.history_screen.stock_changed.connect(lambda: self.items_screen.refresh())
+		self.items_screen.history_requested.connect(self._show_item_history)
+
 
 
 		self.stock_screen.attention_count_changed.connect(self._show_attention_count)
@@ -54,6 +61,12 @@ class MainWindow(QMainWindow):
 			self.stock_screen.refresh()
 		elif screen is self.items_screen:
 			self.items_screen.refresh()
+		elif screen is self.history_screen:
+			self.history_screen.refresh()
+
+	def _show_item_history(self, product_id: int, name: str) -> None:
+		self.history_screen.show_item(product_id, name)
+		self.tabs.setCurrentWidget(self.history_screen)
 
 
 	def _show_attention_count(self, count: int) -> None:
