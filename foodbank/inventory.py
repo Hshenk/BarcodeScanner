@@ -403,6 +403,25 @@ def list_linked_products(conn: sqlite3.Connection, item_id: int) -> list[Product
 	)
 	return [Product.from_row(row) for row in rows]
 
+def next_custom_code(conn: sqlite3.Connection) -> str:
+	"""The next unused code for an item without a barcode: FB00001, FB00002, …"""
+	rows = conn.execute("SELECT barcode FROM products WHERE barcode LIKE ?", (barcodes.CUSTOM_PREFIX + "%",))
+	numbers = [barcodes.custom_code_number(row["barcode"]) for row in rows]
+	highest = max((number for number in numbers if number is not None), default=0)
+	return barcodes.custom_code(highest + 1)
+
+
+def list_custom_products(conn: sqlite3.Connection) -> list[Product]:
+	"""Barcodes we made ourselves, in categories that aren't archived, by category then name."""
+	rows = conn.execute(
+		"""
+		SELECT p.* FROM products p
+		JOIN categories c ON c.id = p.category_id
+		WHERE p.is_custom = 1 AND c.archived = 0
+		ORDER BY c.name, p.name COLLATE NOCASE
+		"""
+	)
+	return [Product.from_row(row) for row in rows]
 
 def update_product(
 	conn: sqlite3.Connection,

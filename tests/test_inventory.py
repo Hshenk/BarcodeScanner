@@ -1094,3 +1094,30 @@ def test_failed_edit_after_creating_a_category_rolls_it_back(db_conn, can, monke
 		edit(db_conn, can, category_name="Brand new")
 	assert inv.find_category_by_name(db_conn, "Brand new") is None
 	assert inv.get_product(db_conn, can.id) == can
+
+
+# --- items without barcodes (guide 08)
+
+
+def test_first_custom_code(db_conn):
+	assert inv.next_custom_code(db_conn) == "FB00001"
+
+
+def test_next_custom_code_follows_the_highest_in_use(db_conn, corn, can):
+	inv.create_product(db_conn, "FB00001", "Apples", corn.id)
+	inv.create_product(db_conn, "fb00009", "Bananas", corn.id)  # stored as FB00009
+	inv.create_product(db_conn, "FBX12345", "Odd code", corn.id)  # not one of ours; ignored
+	assert inv.next_custom_code(db_conn) == "FB00010"
+
+
+def test_list_custom_products_by_category_then_name(db_conn, corn, can):
+	produce = inv.create_category(db_conn, "Produce")
+	bakery = inv.create_category(db_conn, "Bakery")
+	old = inv.create_category(db_conn, "Old")
+	inv.register_product(db_conn, inv.next_custom_code(db_conn), "bananas", "Produce")
+	inv.register_product(db_conn, inv.next_custom_code(db_conn), "Apples", "Produce")
+	inv.register_product(db_conn, inv.next_custom_code(db_conn), "Bread", "Bakery")
+	inv.register_product(db_conn, inv.next_custom_code(db_conn), "Gone", "Old")
+	inv.archive_category(db_conn, old.id)
+	assert [p.name for p in inv.list_custom_products(db_conn)] == ["Bread", "Apples", "bananas"]  # not the can, not archived
+	assert all(p.is_custom for p in inv.list_custom_products(db_conn))

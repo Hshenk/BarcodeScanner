@@ -2,6 +2,7 @@
 
 import logging
 import sqlite3
+from datetime import date
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, Signal
@@ -19,12 +20,25 @@ from PySide6.QtWidgets import (
 	QTableWidgetItem,
 	QVBoxLayout,
 	QWidget,
+	QDialog,
 )
 
 from foodbank import inventory as inv
 from foodbank.inventory import InventoryError, ItemStock
 from foodbank.ui.common import GREEN, RED, set_font
 from foodbank.ui.edit_item_dialog import EditItemDialog
+from foodbank.inventory import InventoryError, ItemStock, Product
+from foodbank.ui.common import GREEN, RED, set_font
+from foodbank.ui.edit_item_dialog import EditItemDialog
+from foodbank.ui.new_item_dialog import NewItemDialog
+from foodbank.ui.printing import (
+	Document,
+	LabelDocument,
+	LabelOptionsDialog,
+	ScanSheetDocument,
+	ScanSheetEntry,
+	print_with_preview,
+)
 
 
 log = logging.getLogger(__name__)
@@ -106,8 +120,21 @@ class ItemsScreen(QWidget):
 		for button in (self.edit_button, self.history_button):
 			button.setMinimumHeight(48)
 			set_font(button, 14)
+		
 		self.edit_button.clicked.connect(self.edit_item)
 		self.history_button.clicked.connect(self.show_history)
+		self.new_custom_button = QPushButton("New item without barcode…")
+		self.scan_sheet_button = QPushButton("Print scan sheet…")
+		self.labels_button = QPushButton("Print labels…")
+		for button in (self.new_custom_button, self.scan_sheet_button, self.labels_button):
+			button.setMinimumHeight(48)
+			set_font(button, 14)
+		self.new_custom_button.clicked.connect(self.new_custom_item)
+		self.scan_sheet_button.clicked.connect(self.print_scan_sheet)
+		self.labels_button.clicked.connect(self.print_labels)
+		without_barcodes = QLabel("Items without barcodes")
+		set_font(without_barcodes, 12, bold=True)
+
 		help_text = QLabel(
 			"Cases linked to an item count toward that item: scanning a case of 24 adds 24.\n\n"
 			"Count corrections made for a whole category on the Stock tab appear on their own "
@@ -121,6 +148,11 @@ class ItemsScreen(QWidget):
 		actions.addWidget(self.count_button)
 		actions.addWidget(self.edit_button)
 		actions.addWidget(self.history_button)
+		actions.addSpacing(16)
+		actions.addWidget(without_barcodes)
+		actions.addWidget(self.new_custom_button)
+		actions.addWidget(self.scan_sheet_button)
+		actions.addWidget(self.labels_button)
 		actions.addSpacing(12)
 		actions.addWidget(help_text)
 		actions.addStretch()
@@ -216,7 +248,7 @@ class ItemsScreen(QWidget):
 	def _update_buttons(self) -> None:
 		# Corrections rows can be selected, but there's nothing to do with them.
 		has_item = self.selected_item() is not None
-		for button in (self.count_button, self.edit_button, self.history_button):
+		for button in (self.count_button, self.edit_button, self.history_button, self.labels_button):
 			button.setEnabled(has_item)
 
 
@@ -271,6 +303,38 @@ class ItemsScreen(QWidget):
 		if item is not None:
 			self.history_requested.emit(item.product_id, item.name)
 
+	def new_custom_item(self) -> None:
+		product = self._register_custom(inv.next_custom_code(self.conn))
+		if product is None:
+			return
+		self._show_status(
+			f'Created "{product.name}" with code {product.barcode}. '
+			"Print the scan sheet again to add it to the sheet by the computer.",
+			GREEN,
+		)
+		self.refresh(select_product_id=product.item_id)
+
+	def print_scan_sheet(self) -> None:
+		products = inv.list_custom_products(self.conn)
+		if not products:
+			self._show_status(
+				'There are no items without barcodes yet. Use "New item without barcode…" first.', RED
+			)
+			return
+		category_names = {c.id: c.name for c in inv.list_categories(self.conn, include_archived=True)}
+		entries = [ScanSheetEntry(p.name, category_names[p.category_id], p.barcode) for p in products]
+		self._preview(ScanSheetDocument(entries, printed_on=date.today().isoformat()))
+
+	def print_labels(self) -> None:
+		item = self.selected_item()
+		if item is None:
+			return
+		options = self._ask_label_options(item.name)
+		if options is None:
+			return
+		count, start = options
+		self._preview(LabelDocument(item.name, item.barcode, count, start))
+
 
 	# --- Dialogs (small methods, so tests can replace them) ---------------------------
 
@@ -282,4 +346,28 @@ class ItemsScreen(QWidget):
 		dialog = EditItemDialog(self.conn, product_id, parent=self)
 		dialog.exec()
 		return dialog.changed
+	
+	def _register_custom(self, code: str) -> Product | None:
+		dialog = NewItemDialog(
+			self.conn,
+			code,
+			save_text="Save",
+			lookup_function=None,
+			intro=(
+				f"New item without a barcode. It will use the code <b>{code}</b>, "
+				"which you can print on the scan sheet or on labels."
+			),
+			parent=self,
+		)
+		dialog.exec()
+		return dialog.product
+
+	def _ask_label_options(self, item_name: str) -> tuple[int, int] | None:
+		dialog = LabelOptionsDialog(item_name, parent=self)
+		if dialog.exec() != QDialog.DialogCode.Accepted.value:
+			return None
+		return dialog.options()
+
+	def _preview(self, document: Document) -> None:
+		print_with_preview(self, document)
 

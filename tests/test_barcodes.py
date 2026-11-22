@@ -119,3 +119,21 @@ def test_unexpected_characters_are_rejected_with_keyboard_hint(raw):
 
 def test_invalid_barcode_error_is_a_value_error():
 	assert issubclass(InvalidBarcodeError, ValueError)
+
+
+# --- our FB codes (guide 08)
+
+
+@pytest.mark.parametrize("number, code", [(1, "FB00001"), (42, "FB00042"), (99999, "FB99999"), (123456, "FB123456")])
+def test_custom_code_format(number, code):
+	assert barcodes.custom_code(number) == code
+	assert barcodes.custom_code_number(code) == number
+
+
+@pytest.mark.parametrize("code", ["0036000291452", "FBX00042", "FB", "FB12A45"])
+def test_custom_code_number_ignores_other_codes(code):
+	assert barcodes.custom_code_number(code) is None
+
+
+def test_custom_codes_pass_normalization_unchanged():
+	assert normalize(barcodes.custom_code(7)) == "FB00007"

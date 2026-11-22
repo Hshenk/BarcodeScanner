@@ -368,3 +368,21 @@ def test_unticked_case_ignores_a_picked_item(make_dialog, items, categories):
 	assert dialog.product.contains_product_id is None
 	assert dialog.product.units_per_scan == 1
 	assert dialog.product.category_id == categories["Soup"].id
+
+
+# --- custom intro text (guide 08)
+
+
+def test_custom_intro_text_replaces_the_default(make_dialog):
+	dialog = make_dialog(barcode="FB00012", intro="New item without a barcode: <b>FB00012</b>")
+	texts = [label.text() for label in dialog.findChildren(QLabel)]
+	assert "New item without a barcode: <b>FB00012</b>" in texts
+	assert not any("isn't in the system yet" in text for text in texts)
+
+
+def test_custom_code_item_is_saved_as_custom(make_dialog, categories):
+	dialog = make_dialog(barcode="FB00012", intro="x")
+	fill(dialog, name="Apples (1 bag)", category="Produce")
+	dialog.save_button.click()
+	assert dialog.product.barcode == "FB00012"
+	assert dialog.product.is_custom is True

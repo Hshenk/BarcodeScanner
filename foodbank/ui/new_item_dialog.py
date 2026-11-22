@@ -49,6 +49,7 @@ class NewItemDialog(QDialog):
 		save_text: str = "Save",
 		default_category_id: int | None = None,
 		lookup_function: LookupFunction | None = lookup.lookup_product_name,
+		intro: str | None = None,
 		parent: QWidget | None = None,
 	) -> None:
 		super().__init__(parent)
@@ -69,8 +70,9 @@ class NewItemDialog(QDialog):
 		self.setMinimumWidth(640)
 		set_font(self, 14)
 
-		intro = QLabel(
-			f"This barcode isn't in the system yet: <b>{barcode}</b><br>"
+		intro_label = QLabel(
+			intro
+			or f"This barcode isn't in the system yet: <b>{barcode}</b><br>"
 			"Describe it once, and it will be recognized from now on."
 		)
 
@@ -156,7 +158,7 @@ class NewItemDialog(QDialog):
 
 
 		layout = QVBoxLayout(self)
-		layout.addWidget(intro)
+		layout.addWidget(intro_label)
 		layout.addSpacing(8)
 		layout.addLayout(form)
 		layout.addWidget(self.error_label)

@@ -64,3 +64,15 @@ def normalize(raw: str) -> str:
 
 def is_custom_code(code: str) -> bool:
 	return code.startswith(CUSTOM_PREFIX)
+
+def custom_code(number: int) -> str:
+	"""Our own code for an item without a barcode: 42 -> "FB00042"."""
+	return f"{CUSTOM_PREFIX}{number:05d}"
+
+
+def custom_code_number(code: str) -> int | None:
+	"""The number in one of our codes ("FB00042" -> 42), or None if it isn't one."""
+	if not is_custom_code(code):
+		return None
+	digits = code[len(CUSTOM_PREFIX):]
+	return int(digits) if digits.isdigit() else None

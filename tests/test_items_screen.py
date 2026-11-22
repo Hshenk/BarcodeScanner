@@ -245,3 +245,80 @@ def test_show_history_asks_for_the_selected_item(screen, stock):
 	select(screen, "Corn 15oz")
 	screen.history_button.click()
 	assert requests == [(stock["can"].id, "Corn 15oz")]
+
+
+# --- items without barcodes, scan sheet, labels (guide 08)
+
+
+@pytest.fixture
+def previews(screen, monkeypatch):
+	shown = []
+	monkeypatch.setattr(screen, "_preview", shown.append)
+	return shown
+
+
+def test_without_barcode_buttons(screen):
+	assert screen.new_custom_button.isEnabled()
+	assert screen.scan_sheet_button.isEnabled()
+	assert not screen.labels_button.isEnabled()
+	select(screen, "Corn 15oz")
+	assert screen.labels_button.isEnabled()
+	select(screen, CORRECTIONS_TEXT)
+	assert not screen.labels_button.isEnabled()
+
+
+def test_new_custom_item(screen, db_conn, monkeypatch):
+	codes = []
+
+	def register(code):
+		codes.append(code)
+		return inv.register_product(db_conn, code, "Apples (1 bag)", "Produce")
+
+	monkeypatch.setattr(screen, "_register_custom", register)
+	screen.new_custom_button.click()
+
+	assert codes == ["FB00001"]
+	assert "FB00001" in screen.status_label.text()
+	assert "scan sheet" in screen.status_label.text()
+	assert screen.selected_item().name == "Apples (1 bag)"
+
+
+def test_cancelled_custom_item_does_nothing(screen, monkeypatch):
+	monkeypatch.setattr(screen, "_register_custom", lambda code: None)
+	screen.new_custom_item()
+	assert screen.status_label.text() == ""
+
+
+def test_scan_sheet_without_custom_items(screen, previews):
+	screen.scan_sheet_button.click()
+	assert previews == []
+	assert "no items without barcodes" in screen.status_label.text()
+
+
+def test_scan_sheet_lists_custom_items(screen, db_conn, previews):
+	inv.register_product(db_conn, "FB00001", "Bananas (1 bunch)", "Produce")
+	inv.register_product(db_conn, "FB00002", "Apples (1 bag)", "Produce")
+	screen.print_scan_sheet()
+	document = previews[0]
+	assert [(e.name, e.category, e.code) for e in document.entries] == [
+		("Apples (1 bag)", "Produce", "FB00002"),
+		("Bananas (1 bunch)", "Produce", "FB00001"),
+	]
+	assert document.page_count == 1
+
+
+def test_print_labels_for_the_selected_item(screen, stock, previews, monkeypatch):
+	asked = []
+	monkeypatch.setattr(screen, "_ask_label_options", lambda name: asked.append(name) or (5, 6))
+	select(screen, "Corn 15oz")
+	screen.labels_button.click()
+	assert asked == ["Corn 15oz"]
+	document = previews[0]
+	assert (document.name, document.code, document.count, document.start) == ("Corn 15oz", "0036000291452", 5, 6)
+
+
+def test_cancelled_label_options_print_nothing(screen, previews, monkeypatch):
+	monkeypatch.setattr(screen, "_ask_label_options", lambda name: None)
+	select(screen, "Corn 15oz")
+	screen.print_labels()
+	assert previews == []
