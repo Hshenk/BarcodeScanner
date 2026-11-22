@@ -209,3 +209,21 @@ def test_label_options_limits(options_dialog):
 	assert options_dialog.start_box.maximum() == 30
 	assert options_dialog.count_box.maximum() == 300
 	assert not options_dialog.preview_button.autoDefault()
+
+
+# --- lines and fills (guide 09a)
+
+
+def test_line_and_fill_draw_where_expected(qapp):
+	dpi = 254  # 10 pixels per millimetre
+	image = QImage(400, 400, QImage.Format.Format_RGB32)
+	image.fill(QColor("white"))
+	painter = QPainter(image)
+	page = PagePainter(painter, dpi)
+	page.fill(2, 2, 10, 5, "#ff0000")  # 20..120 x 20..70 px
+	page.line(0, 30, 40, 30, color="#000000", width=0.5)  # horizontal line at y = 300 px
+	painter.end()
+	assert image.pixelColor(70, 45) == QColor("#ff0000")
+	assert image.pixelColor(130, 45) == QColor("white")
+	assert image.pixelColor(200, 300).lightness() < 100
+	assert image.pixelColor(200, 320) == QColor("white")

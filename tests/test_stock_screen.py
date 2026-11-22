@@ -1,6 +1,9 @@
+import re
+
 import pytest
 from PySide6.QtCore import Qt
 
+from foodbank import db, reports
 from foodbank import inventory as inv
 from foodbank.inventory import Reason
 from foodbank.ui.stock_screen import LIGHT_ORANGE, StockScreen
@@ -335,3 +338,72 @@ def test_actions_without_selection_do_nothing(screen, monkeypatch, action):
 	asked = answer(monkeypatch, screen, _ask_int=1, _ask_text="x", _ask_choice="Pasta", _confirm=True)
 	getattr(screen, action)()
 	assert asked == []
+
+
+# --- printouts (guide 09a)
+
+
+@pytest.fixture
+def previews(screen, monkeypatch):
+	shown = []
+	monkeypatch.setattr(screen, "_preview", shown.append)
+	return shown
+
+
+def test_printout_buttons_need_no_selection(screen):
+	for button in (screen.menu_button, screen.report_button, screen.export_button):
+		assert button.isEnabled()
+
+
+def test_print_menu_uses_and_remembers_the_options(screen, db_conn, previews, monkeypatch):
+	asked = []
+	monkeypatch.setattr(screen, "_ask_menu_options", lambda by_items, limited: asked.append((by_items, limited)) or (False, True))
+	screen.menu_button.click()
+	assert asked == [(False, True)]  # the defaults
+	document = previews[0]
+	assert [line.text for line in document.lines] == ["Canned corn", "Cereal", "Pasta"]  # what has stock
+	assert [line.limited for line in document.lines] == [True, False, False]
+
+	monkeypatch.setattr(screen, "_ask_menu_options", lambda by_items, limited: asked.append((by_items, limited)) or (True, False))
+	screen.print_menu()
+	assert reports.get_menu_options(db_conn) == (True, False)
+	screen.print_menu()
+	assert asked[-1] == (True, False)  # the dialog opened with the remembered choices
+
+
+def test_cancelled_menu_prints_and_saves_nothing(screen, db_conn, previews, monkeypatch):
+	monkeypatch.setattr(screen, "_ask_menu_options", lambda by_items, limited: None)
+	screen.print_menu()
+	assert previews == []
+	assert db.get_setting(db_conn, reports.MENU_STYLE_KEY) is None
+
+
+def test_print_stock_report(screen, previews):
+	screen.report_button.click()
+	document = previews[0]
+	assert [table.title for table in document.tables] == ["Categories", "Items"]
+	assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", document.as_of)
+	assert [row.cells[0] for row in document.tables[0].rows] == ["Beans", "Canned corn", "Cereal", "Pasta"]
+
+
+def test_export_excel(screen, tmp_path, monkeypatch):
+	path = tmp_path / "stock.csv"
+	suggested = []
+	monkeypatch.setattr(screen, "_ask_save_path", lambda default: suggested.append(default) or path)
+	screen.export_button.click()
+	assert suggested[0].name.startswith("Food bank stock ") and suggested[0].suffix == ".csv"
+	assert path.exists()
+	assert "Saved" in screen.status_label.text() and str(path) in screen.status_label.text()
+
+
+def test_export_cancelled(screen, monkeypatch):
+	monkeypatch.setattr(screen, "_ask_save_path", lambda default: None)
+	screen.export_excel()
+	assert screen.status_label.text() == ""
+
+
+def test_export_failure_explains_what_to_do(screen, tmp_path, monkeypatch):
+	monkeypatch.setattr(screen, "_ask_save_path", lambda default: tmp_path / "missing folder" / "stock.csv")
+	screen.export_excel()
+	assert "Couldn't save the file" in screen.status_label.text()
+	assert "close it there" in screen.status_label.text()

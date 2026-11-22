@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from PySide6.QtCore import QMarginsF, QRectF, Qt
+from PySide6.QtCore import QMarginsF, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPageLayout, QPageSize, QPagedPaintDevice, QPainter, QPdfWriter, QPen
 from PySide6.QtPrintSupport import QPrinter, QPrintPreviewDialog
 from PySide6.QtWidgets import QDialog, QFormLayout, QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout, QWidget
@@ -61,6 +61,14 @@ class PagePainter:
 		self.painter.setBrush(Qt.BrushStyle.NoBrush)
 		radius = self.px(2)
 		self.painter.drawRoundedRect(QRectF(self.px(x), self.px(y), self.px(width), self.px(height)), radius, radius)
+	
+	def line(self, x1: float, y1: float, x2: float, y2: float, color: str = LIGHT_GRAY, width: float = 0.3) -> None:
+		self.painter.setPen(QPen(QColor(color), self.px(width)))
+		self.painter.drawLine(QPointF(self.px(x1), self.px(y1)), QPointF(self.px(x2), self.px(y2)))
+
+	def fill(self, x: float, y: float, width: float, height: float, color: str) -> None:
+		"""A solid rectangle, e.g. to shade a table row."""
+		self.painter.fillRect(QRectF(self.px(x), self.px(y), self.px(width), self.px(height)), QColor(color))
 
 	def barcode(self, x: float, y: float, height: float, text: str, max_width: float) -> None:
 		"""Draw text as a Code 128 barcode, quiet zones included, within max_width (mm) from x."""

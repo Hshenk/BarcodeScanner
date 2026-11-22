@@ -19,11 +19,18 @@ from PySide6.QtWidgets import (
 	QTableWidgetItem,
 	QVBoxLayout,
 	QWidget,
+	QDialog,
+	QFileDialog,
 )
+from datetime import date, datetime
+from pathlib import Path
 
 from foodbank import inventory as inv
 from foodbank.inventory import InventoryError, StockLevel
 from foodbank.ui.common import GREEN, ORANGE, RED, set_font
+from foodbank import reports
+from foodbank.ui.printing import Document, print_with_preview
+from foodbank.ui.report_documents import MenuDocument, MenuOptionsDialog, StockReportDocument
 
 log = logging.getLogger(__name__)
 
@@ -103,9 +110,23 @@ class StockScreen(QWidget):
 		self.rename_button.clicked.connect(self.rename)
 		self.merge_button.clicked.connect(self.merge)
 		self.archive_button.clicked.connect(self.toggle_archived)
+		self.menu_button = QPushButton("Print customer menu…")
+		self.report_button = QPushButton("Print stock report…")
+		self.export_button = QPushButton("Export to Excel…")
+		self.menu_button.clicked.connect(self.print_menu)
+		self.report_button.clicked.connect(self.print_stock_report)
+		self.export_button.clicked.connect(self.export_excel)
+		printouts = QLabel("Printouts")
+		set_font(printouts, 12, bold=True)
 
 		actions = QVBoxLayout()
 		for button in self._action_buttons():
+			button.setMinimumHeight(48)
+			set_font(button, 14)
+			actions.addWidget(button)
+		actions.addSpacing(16)
+		actions.addWidget(printouts)
+		for button in (self.menu_button, self.report_button, self.export_button):
 			button.setMinimumHeight(48)
 			set_font(button, 14)
 			actions.addWidget(button)
@@ -338,6 +359,37 @@ class StockScreen(QWidget):
 			return
 		self._done(message, level.category_id)
 
+	# --- Printouts -------------------------------------------------------------------
+
+	def print_menu(self) -> None:
+		options = self._ask_menu_options(*reports.get_menu_options(self.conn))
+		if options is None:
+			return
+		by_items, show_limited = options
+		reports.save_menu_options(self.conn, by_items, show_limited)
+		self._preview(MenuDocument(reports.menu_lines(self.conn, by_items, show_limited), date.today()))
+
+	def print_stock_report(self) -> None:
+		as_of = datetime.now().strftime("%Y-%m-%d %H:%M")
+		self._preview(StockReportDocument(reports.stock_report_tables(self.conn), as_of))
+
+	def export_excel(self) -> None:
+		suggested = Path.home() / "Documents" / f"Food bank stock {date.today().isoformat()}.csv"
+		path = self._ask_save_path(suggested)
+		if path is None:
+			return
+		try:
+			rows = reports.export_stock_csv(self.conn, path)
+		except OSError as error:
+			self._show_status(
+				f"Couldn't save the file ({error.strerror or error}). "
+				"If it's open in Excel, close it there and try again.",
+				RED,
+			)
+			return
+		log.info("Exported %d rows to %s", rows, path)
+		self._show_status(f"Saved {rows} rows to {path}. Double-click the file to open it in Excel.", GREEN)
+
 	# --- Dialogs (small methods, so tests can replace them) ---------------------------
 
 	def _ask_int(self, title: str, label: str, value: int, minimum: int, maximum: int) -> int | None:
@@ -361,3 +413,16 @@ class StockScreen(QWidget):
 			QMessageBox.StandardButton.No,
 		)
 		return answer == QMessageBox.StandardButton.Yes
+
+	def _ask_menu_options(self, by_items: bool, show_limited: bool) -> tuple[bool, bool] | None:
+		dialog = MenuOptionsDialog(by_items, show_limited, parent=self)
+		if dialog.exec() != QDialog.DialogCode.Accepted.value:
+			return None
+		return dialog.options()
+
+	def _ask_save_path(self, suggested: Path) -> Path | None:
+		path, _ = QFileDialog.getSaveFileName(self, "Export stock for Excel", str(suggested), "CSV files (*.csv)")
+		return Path(path) if path else None
+
+	def _preview(self, document: Document) -> None:
+		print_with_preview(self, document)
