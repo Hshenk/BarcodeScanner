@@ -227,3 +227,20 @@ def test_line_and_fill_draw_where_expected(qapp):
 	assert image.pixelColor(130, 45) == QColor("white")
 	assert image.pixelColor(200, 300).lightness() < 100
 	assert image.pixelColor(200, 320) == QColor("white")
+
+
+# --- PDFs in memory (guide 09b)
+
+
+def test_pdf_bytes_builds_the_whole_pdf_in_memory(qapp):
+	from foodbank.ui.printing import pdf_bytes
+
+	data = pdf_bytes(LabelDocument("Apples", "FB00001", count=31))
+	assert data.startswith(b"%PDF")
+	assert data.rstrip().endswith(b"%%EOF")
+	assert len(re.findall(rb"/Type\s*/Page(?!s)", data)) == 2
+
+
+def test_save_pdf_raises_when_the_file_cannot_be_written(qapp, tmp_path):
+	with pytest.raises(OSError):
+		save_pdf(tmp_path / "no such folder" / "labels.pdf", LabelDocument("Apples", "FB00001", count=1))

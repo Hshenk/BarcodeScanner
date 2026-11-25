@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from PySide6.QtCore import QMarginsF, QPointF, QRectF, Qt
+from PySide6.QtCore import QBuffer, QIODevice, QMarginsF, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPageLayout, QPageSize, QPagedPaintDevice, QPainter, QPdfWriter, QPen
 from PySide6.QtPrintSupport import QPrinter, QPrintPreviewDialog
 from PySide6.QtWidgets import QDialog, QFormLayout, QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout, QWidget
@@ -197,13 +197,23 @@ def print_with_preview(parent: QWidget, document: Document) -> None:
 	dialog.exec()
 
 
-def save_pdf(path: Path, document: Document) -> None:
-	writer = QPdfWriter(str(path))
+def pdf_bytes(document: Document) -> bytes:
+	"""The document as the contents of a PDF file, built in memory."""
+	buffer = QBuffer()
+	buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+	writer = QPdfWriter(buffer)
 	writer.setPageSize(QPageSize(QPageSize.PageSizeId.Letter))
 	writer.setPageMargins(QMarginsF(0, 0, 0, 0))
 	writer.setResolution(PDF_RESOLUTION)
 	writer.setTitle(document.title)
 	render(writer, document)
+	return buffer.data().data()
+
+
+def save_pdf(path: Path, document: Document) -> None:
+	"""Save the document as a PDF file. Raises OSError if the file can't be written."""
+	path.write_bytes(pdf_bytes(document))
+
 
 
 # --- Label options --------------------------------------------------------------------

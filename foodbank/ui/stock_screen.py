@@ -61,6 +61,11 @@ def _sort_key(level: StockLevel) -> tuple:
 class StockScreen(QWidget):
 	# Emitted after every refresh with the number of categories needing attention.
 	attention_count_changed = Signal(int)
+	# Emitted after a change made on this screen (warning level, count, rename, merge, archive).
+	stock_changed = Signal()
+	# Emitted to ask the main window to open the remote report settings.
+	remote_report_requested = Signal()
+
 
 	def __init__(self, conn: sqlite3.Connection, parent: QWidget | None = None) -> None:
 		super().__init__(parent)
@@ -116,6 +121,8 @@ class StockScreen(QWidget):
 		self.menu_button.clicked.connect(self.print_menu)
 		self.report_button.clicked.connect(self.print_stock_report)
 		self.export_button.clicked.connect(self.export_excel)
+		self.remote_button = QPushButton("Remote report…")
+		self.remote_button.clicked.connect(self.remote_report_requested)
 		printouts = QLabel("Printouts")
 		set_font(printouts, 12, bold=True)
 
@@ -126,7 +133,7 @@ class StockScreen(QWidget):
 			actions.addWidget(button)
 		actions.addSpacing(16)
 		actions.addWidget(printouts)
-		for button in (self.menu_button, self.report_button, self.export_button):
+		for button in (self.menu_button, self.report_button, self.export_button, self.remote_button):
 			button.setMinimumHeight(48)
 			set_font(button, 14)
 			actions.addWidget(button)
@@ -239,6 +246,7 @@ class StockScreen(QWidget):
 		log.info("%s", message)
 		self._show_status(message, GREEN)
 		self.refresh(select_category_id=category_id)
+		self.stock_changed.emit()
 
 	# --- Actions ---------------------------------------------------------------------
 

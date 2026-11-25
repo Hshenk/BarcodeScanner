@@ -3,13 +3,14 @@
 import sqlite3
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QMainWindow, QTabWidget
+from PySide6.QtWidgets import QMainWindow, QTabWidget, QLabel
 
 from foodbank import APP_NAME, __version__, paths
 from foodbank.ui.scan_screen import ScanScreen
 from foodbank.ui.stock_screen import StockScreen
 from foodbank.ui.items_screen import ItemsScreen
 from foodbank.ui.history_screen import HistoryScreen
+from foodbank.ui.remote_report import RemoteReportDialog, RemoteReporter
 
 
 
@@ -24,6 +25,8 @@ class MainWindow(QMainWindow):
 		self.stock_screen = StockScreen(conn)
 		self.items_screen = ItemsScreen(conn)
 		self.history_screen = HistoryScreen(conn)
+		self.remote_report = RemoteReporter(conn, parent=self)
+
 
 		self.tabs = QTabWidget()
 		self.tabs.setDocumentMode(True)
@@ -45,12 +48,21 @@ class MainWindow(QMainWindow):
 		self.history_screen.stock_changed.connect(lambda: self.items_screen.refresh())
 		self.items_screen.history_requested.connect(self._show_item_history)
 
+		for screen in (self.scan_screen, self.stock_screen, self.items_screen, self.history_screen):
+			screen.stock_changed.connect(lambda: self.remote_report.schedule())
+		self.stock_screen.remote_report_requested.connect(self.open_remote_report)
 
 
 		self.stock_screen.attention_count_changed.connect(self._show_attention_count)
 		self.stock_screen.refresh()  # sets the Stock tab's label right away
 
 		self.statusBar().showMessage(f"Version {__version__}   ·   Data folder: {paths.data_dir()}")
+		self.remote_status = QLabel()
+		self.statusBar().addPermanentWidget(self.remote_status)
+		self.remote_report.status_changed.connect(self._show_remote_status)
+		self._show_remote_status(self.remote_report.status)
+		self.remote_report.schedule()  # refresh the report's "As of" time a few minutes after starting
+
 
 	def _tab_changed(self, index: int) -> None:
 		screen = self.tabs.widget(index)
@@ -72,3 +84,14 @@ class MainWindow(QMainWindow):
 	def _show_attention_count(self, count: int) -> None:
 		label = f"Stock ({count} low)" if count else "Stock"
 		self.tabs.setTabText(self.tabs.indexOf(self.stock_screen), label)
+
+	def open_remote_report(self) -> None:
+		RemoteReportDialog(self.remote_report, parent=self).exec()
+
+	def _show_remote_status(self, status: str) -> None:
+		self.remote_status.setText("" if self.remote_report.folder() is None else f"Remote report: {status}")
+
+	def closeEvent(self, event) -> None:
+		self.remote_report.write_pending()  # don't lose the last few minutes of changes
+		super().closeEvent(event)
+

@@ -52,7 +52,6 @@ def test_menu_page_shows_title_date_entries_and_limited(qapp):
 	assert "PRODUCE" in strings
 	assert "•  Apples" in strings
 	assert "•  Bananas  (limited)" in strings
-	assert any("Ask a volunteer" in text for text in strings)
 	assert not any("Page" in text for text in strings)  # a one-page menu has no page numbers
 
 

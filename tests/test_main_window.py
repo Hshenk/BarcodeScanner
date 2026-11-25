@@ -1,11 +1,13 @@
 import pytest
 from PySide6.QtCore import Qt
 
+from foodbank import db
 from foodbank import inventory as inv
-from foodbank.ui import sounds
+from foodbank.ui import main_window, sounds
 from foodbank.ui.history_screen import HistoryScreen
 from foodbank.ui.items_screen import ItemsScreen
 from foodbank.ui.main_window import MainWindow
+from foodbank.ui.remote_report import FILE_NAME, FOLDER_KEY
 from foodbank.ui.scan_screen import Mode, ScanScreen
 from foodbank.ui.stock_screen import StockScreen
 
@@ -139,3 +141,60 @@ def test_undo_in_history_updates_stock_and_items(db_conn, corn, can, window, mon
 	window.history_screen.toggle_undone()
 	assert tab_labels(window)[1] == "Stock (1 low)"
 	assert window.items_screen.table.item(0, 2).text() == "0"
+
+
+# --- remote report (guide 09b)
+
+
+@pytest.fixture
+def report_folder(db_conn, tmp_path):
+	folder = tmp_path / "Food bank report"
+	folder.mkdir()
+	db.set_setting(db_conn, FOLDER_KEY, str(folder))
+	return folder
+
+
+def test_remote_report_is_off_and_hidden_by_default(window):
+	assert window.remote_report.folder() is None
+	assert window.remote_status.text() == ""
+	assert not window.remote_report.pending
+
+
+def test_startup_schedules_a_write_when_turned_on(report_folder, window):
+	assert window.remote_report.pending
+	assert window.remote_status.text() == "Remote report: Not updated yet since the program started."
+
+
+def test_changes_on_every_screen_schedule_a_write(window, monkeypatch):
+	scheduled = []
+	monkeypatch.setattr(window.remote_report, "schedule", lambda: scheduled.append(True))
+	for screen in (window.scan_screen, window.stock_screen, window.items_screen, window.history_screen):
+		screen.stock_changed.emit()
+	assert len(scheduled) == 4
+
+
+def test_status_bar_follows_the_reporter(report_folder, window):
+	window.remote_report.write_now()
+	assert window.remote_status.text().startswith("Remote report: Updated ")
+
+
+def test_closing_writes_a_pending_report(report_folder, db_conn, corn, can, window):
+	window.scan_screen.process_scan(CAN_BARCODE)
+	assert window.remote_report.pending
+	window.close()
+	assert (report_folder / FILE_NAME).read_bytes().startswith(b"%PDF")
+
+
+def test_remote_report_button_opens_the_dialog(window, monkeypatch):
+	opened = []
+
+	class FakeDialog:
+		def __init__(self, reporter, parent):
+			opened.append((reporter, parent))
+
+		def exec(self):
+			return 0
+
+	monkeypatch.setattr(main_window, "RemoteReportDialog", FakeDialog)
+	window.stock_screen.remote_button.click()
+	assert opened == [(window.remote_report, window)]

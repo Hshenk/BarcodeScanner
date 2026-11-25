@@ -407,3 +407,33 @@ def test_export_failure_explains_what_to_do(screen, tmp_path, monkeypatch):
 	screen.export_excel()
 	assert "Couldn't save the file" in screen.status_label.text()
 	assert "close it there" in screen.status_label.text()
+
+
+# --- remote report support (guide 09b)
+
+
+def test_successful_changes_announce_stock_changed(screen, monkeypatch):
+	changes = []
+	screen.stock_changed.connect(lambda: changes.append(True))
+	answer(monkeypatch, screen, _ask_int=50)
+	select(screen, "Cereal")
+	screen.set_warning_level()
+	assert changes == [True]
+
+
+def test_cancelled_or_failed_changes_do_not_announce(screen, monkeypatch):
+	changes = []
+	screen.stock_changed.connect(lambda: changes.append(True))
+	answer(monkeypatch, screen, _ask_int=None, _ask_text="pasta")
+	select(screen, "Cereal")
+	screen.set_warning_level()  # cancelled
+	screen.rename()  # fails: name taken
+	assert changes == []
+
+
+def test_remote_report_button_asks_the_main_window(screen):
+	requests = []
+	screen.remote_report_requested.connect(lambda: requests.append(True))
+	assert screen.remote_button.isEnabled()
+	screen.remote_button.click()
+	assert requests == [True]

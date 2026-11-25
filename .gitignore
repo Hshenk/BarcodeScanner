@@ -14,3 +14,6 @@ data/
 # PyInstaller output (guide 10)
 build/
 dist/
+
+# Sync data
+sync/
