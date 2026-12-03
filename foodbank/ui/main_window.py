@@ -3,7 +3,7 @@
 import sqlite3
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QMainWindow, QTabWidget, QLabel
+from PySide6.QtWidgets import QMainWindow, QTabWidget, QLabel, QPushButton
 
 from foodbank import APP_NAME, __version__, paths
 from foodbank.ui.scan_screen import ScanScreen
@@ -11,6 +11,8 @@ from foodbank.ui.stock_screen import StockScreen
 from foodbank.ui.items_screen import ItemsScreen
 from foodbank.ui.history_screen import HistoryScreen
 from foodbank.ui.remote_report import RemoteReportDialog, RemoteReporter
+from foodbank.ui.backups import BackupDialog, BackupKeeper
+from foodbank.ui.common import RED
 
 
 
@@ -26,6 +28,7 @@ class MainWindow(QMainWindow):
 		self.items_screen = ItemsScreen(conn)
 		self.history_screen = HistoryScreen(conn)
 		self.remote_report = RemoteReporter(conn, parent=self)
+		self.backups = BackupKeeper(conn, parent=self)
 
 
 		self.tabs = QTabWidget()
@@ -63,6 +66,15 @@ class MainWindow(QMainWindow):
 		self._show_remote_status(self.remote_report.status)
 		self.remote_report.schedule()  # refresh the report's "As of" time a few minutes after starting
 
+		self.backup_button = QPushButton()
+		self.backup_button.setFlat(True)
+		self.backup_button.setToolTip("Backups")
+		self.backup_button.clicked.connect(self.open_backups)
+		self.statusBar().addPermanentWidget(self.backup_button)
+		self.backups.status_changed.connect(self._show_backup_status)
+		self._show_backup_status(self.backups.status)
+		self.backups.backup_if_needed()  # the first time the program opens each day
+
 
 	def _tab_changed(self, index: int) -> None:
 		screen = self.tabs.widget(index)
@@ -91,7 +103,15 @@ class MainWindow(QMainWindow):
 	def _show_remote_status(self, status: str) -> None:
 		self.remote_status.setText("" if self.remote_report.folder() is None else f"Remote report: {status}")
 
+	def open_backups(self) -> None:
+		BackupDialog(self.backups, parent=self).exec()
+
+	def _show_backup_status(self, status: str) -> None:
+		self.backup_button.setText(status)
+		self.backup_button.setStyleSheet(f"color: {RED};" if status.startswith("Backup problem") else "")
+
 	def closeEvent(self, event) -> None:
 		self.remote_report.write_pending()  # don't lose the last few minutes of changes
+		self.backups.backup_if_needed()  # e.g. if the program was opened before midnight
 		super().closeEvent(event)
 

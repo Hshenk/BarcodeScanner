@@ -68,8 +68,8 @@ class ModeLook:
 	background: str
 
 MODE_LOOKS = {
-	Mode.ADD: ModeLook("+  ADD ITEMS", "ADDING ITEMS: scan food coming in", GREEN, LIGHT_GREEN),
-	Mode.REMOVE: ModeLook("−  REMOVE ITEMS", "REMOVING ITEMS: scan food going out", RED, LIGHT_RED),
+	Mode.ADD: ModeLook("+  ADD ITEMS", "ADDING ITEMS", GREEN, LIGHT_GREEN),
+	Mode.REMOVE: ModeLook("−  REMOVE ITEMS", "REMOVING ITEMS", RED, LIGHT_RED),
 }
 
 # The reasons offered in each mode, in order. The first one is the default.
@@ -82,8 +82,8 @@ MODE_REASONS = {
 REASON_CHOICE_TEXT = {
 	Reason.DONATION: "Donation",
 	Reason.DISTRIBUTED: "Given out",
-	Reason.DISCARDED: "Thrown out (expired or damaged)",
-	Reason.MISC: "Other (you'll add a note)",
+	Reason.DISCARDED: "Thrown out",
+	Reason.MISC: "Other",
 }
 
 FEEDBACK_COLORS = {"info": BLUE, "success": GREEN, "warning": ORANGE, "error": RED}
@@ -228,8 +228,6 @@ class ScanScreen(QWidget):
 		set_font(self.type_amount_button, 16)
 		self.type_amount_button.clicked.connect(self._type_amount)
 
-		hint = QLabel("Set this before scanning. It goes back to 1 after each scan.")
-		hint.setStyleSheet("color: #555;")
 
 		row = QHBoxLayout()
 		row.addWidget(label)
@@ -239,12 +237,11 @@ class ScanScreen(QWidget):
 		row.addSpacing(12)
 		row.addWidget(self.type_amount_button)
 		row.addSpacing(12)
-		row.addWidget(hint)
 		row.addStretch()
 		return row
 
 	def _build_scan_row(self) -> QVBoxLayout:
-		label = QLabel("Scan or type a barcode:")
+		label = QLabel("Item ID or barcode:")
 		set_font(label, 16, bold=True)
 
 		self.scan_box = ScanBox()

@@ -1,14 +1,17 @@
 """Application startup."""
 
 import logging
+import sqlite3
 import sys
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from foodbank import APP_NAME, __version__, db, paths
+from foodbank import APP_NAME, __version__, backup, db, paths
 from foodbank.logging_setup import setup_logging
+from foodbank.ui.crash_dialog import install_crash_dialog
 from foodbank.ui.main_window import MainWindow
+
 
 log = logging.getLogger(__name__)
 
@@ -19,6 +22,7 @@ def main() -> int:
 	log.info("Starting %s %s (data folder: %s)", APP_NAME, __version__, paths.data_dir())
 
 	app = QApplication(sys.argv)
+	install_crash_dialog()
 	app.setApplicationName(APP_NAME)
 	app.setApplicationVersion(__version__)
 
@@ -31,11 +35,23 @@ def main() -> int:
 	app.setFont(font)
 
 	try:
+		backup.backup_before_upgrade(paths.db_path(), paths.backups_dir())
 		conn = db.open_database()
 	except db.DatabaseTooNewError as error:
 		log.error("%s", error)
 		QMessageBox.critical(None, APP_NAME, str(error))
 		return 1
+	except (sqlite3.DatabaseError, backup.BackupError) as error:
+		log.exception("The database couldn't be opened")
+		QMessageBox.critical(
+			None,
+			APP_NAME,
+			f"The inventory file couldn't be opened ({error}).\n\n"
+			f"Nothing has been changed. Backups are in:\n{paths.backups_dir()}\n\n"
+			"Please get help restoring a backup before using the program again.",
+		)
+		return 1
+
 	log.info("Database ready (schema version %d)", db.get_schema_version(conn))
 
 	window = MainWindow(conn)

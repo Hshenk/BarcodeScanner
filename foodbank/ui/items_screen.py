@@ -136,9 +136,7 @@ class ItemsScreen(QWidget):
 		set_font(without_barcodes, 12, bold=True)
 
 		help_text = QLabel(
-			"Cases linked to an item count toward that item: scanning a case of 24 adds 24.\n\n"
-			"Count corrections made for a whole category on the Stock tab appear on their own "
-			"gray line, because they don't belong to any one item."
+			"Cases linked to an item count toward that item: scanning a case of 24 adds 24."
 		)
 
 		help_text.setWordWrap(True)

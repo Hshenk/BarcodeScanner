@@ -198,3 +198,52 @@ def test_remote_report_button_opens_the_dialog(window, monkeypatch):
 	monkeypatch.setattr(main_window, "RemoteReportDialog", FakeDialog)
 	window.stock_screen.remote_button.click()
 	assert opened == [(window.remote_report, window)]
+
+
+# --- backups (guide 10)
+
+
+def test_startup_makes_todays_backup_and_shows_it(window, data_dir):
+	from foodbank import backup
+
+	assert len(backup.list_backups(data_dir / "backups")) == 1
+	assert window.backup_button.text().startswith("Backed up today at ")
+
+
+def test_reopening_the_same_day_does_not_back_up_again(qapp, db_conn, data_dir):
+	from foodbank import backup
+
+	first = MainWindow(db_conn)
+	second = MainWindow(db_conn)
+	assert len(backup.list_backups(data_dir / "backups")) == 1
+	for window in (first, second):
+		window.deleteLater()
+
+
+def test_backup_problems_turn_the_status_red(window, tmp_path):
+	window.backups.set_extra_folder(tmp_path / "unplugged")
+	window.backups.backup_now()
+	assert window.backup_button.text().startswith("Backup problem")
+	assert "color" in window.backup_button.styleSheet()
+
+
+def test_closing_checks_for_a_backup(window, monkeypatch):
+	checks = []
+	monkeypatch.setattr(window.backups, "backup_if_needed", lambda: checks.append(True))
+	window.close()
+	assert checks == [True]
+
+
+def test_backup_button_opens_the_dialog(window, monkeypatch):
+	opened = []
+
+	class FakeDialog:
+		def __init__(self, keeper, parent):
+			opened.append((keeper, parent))
+
+		def exec(self):
+			return 0
+
+	monkeypatch.setattr(main_window, "BackupDialog", FakeDialog)
+	window.backup_button.click()
+	assert opened == [(window.backups, window)]
