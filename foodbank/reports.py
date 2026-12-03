@@ -3,9 +3,10 @@
 import csv
 import sqlite3
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
-from foodbank import db
+from foodbank import db, stats
 from foodbank import inventory as inv
 from foodbank.inventory import ItemStock, StockLevel
 
@@ -16,18 +17,23 @@ MENU_BY_ITEM = "items"
 CORRECTIONS_LABEL = "Count corrections for the whole category"
 
 
-def needs_attention(level: StockLevel) -> bool:
-	return not level.archived and (level.quantity < 0 or level.is_low)
+def needs_attention(level: StockLevel, days_left: float | None = None) -> bool:
+	if level.archived:
+		return False
+	return level.quantity < 0 or level.is_low or stats.runs_out_soon(days_left)
 
 
-def status_text(level: StockLevel) -> str:
+def status_text(level: StockLevel, days_left: float | None = None) -> str:
 	if level.archived:
 		return "Archived"
 	if level.quantity < 0:
 		return "Below zero: count it"
 	if level.is_low:
 		return "Running low"
+	if stats.runs_out_soon(days_left):
+		return "Runs out within a week"
 	return "OK"
+
 
 
 def _items_by_category(conn: sqlite3.Connection) -> dict[int, list[ItemStock]]:
@@ -133,17 +139,19 @@ class TableChunk:
 	continued: bool  # True if an earlier page already started this table
 
 
-def stock_report_tables(conn: sqlite3.Connection) -> list[Table]:
+def stock_report_tables(conn: sqlite3.Connection, today: date | None = None) -> list[Table]:
 	levels = inv.list_stock_levels(conn)
+	days = stats.days_left_by_category(conn, levels, today or date.today())
 	category_rows = tuple(
 		ReportRow(
 			(
 				level.name,
 				str(level.quantity),
 				str(level.low_stock_threshold) if level.low_stock_threshold else "—",
-				status_text(level),
+				status_text(level, days[level.category_id]),
+				stats.describe_days_left(days[level.category_id]),
 			),
-			highlight=needs_attention(level),
+			highlight=needs_attention(level, days[level.category_id]),
 		)
 		for level in levels
 	)
@@ -161,8 +169,8 @@ def stock_report_tables(conn: sqlite3.Connection) -> list[Table]:
 	return [
 		Table(
 			"Categories",
-			("Category", "In stock", "Warn at", "Status"),
-			(0.46, 0.14, 0.14, 0.26),
+			("Category", "In stock", "Warn at", "Status", "Lasts about"),
+			(0.34, 0.12, 0.12, 0.24, 0.18),
 			(1, 2),
 			category_rows or (none,),
 		),
@@ -207,6 +215,81 @@ def paginate(tables: list[Table], slots_per_page: int, heading_slots: int = 2) -
 	if current:
 		pages.append(current)
 	return pages
+
+# --- Monthly and yearly reports ------------------------------------------------------------
+
+
+def _signed(number: int) -> str:
+	return f"{number:+,}" if number else "0"
+
+
+def period_report_tables(report: stats.PeriodReport) -> list[Table]:
+	totals = report.totals
+	none = ReportRow(("None",), muted=True)
+	summary = Table(
+		"Summary",
+		("", "Amount"),
+		(0.7, 0.3),
+		(1,),
+		(
+			ReportRow(("Donations received", f"{totals.donated:,}")),
+			ReportRow(("Other items received", f"{totals.other_in:,}")),
+			ReportRow(("Given out", f"{totals.given_out:,}")),
+			ReportRow(("Thrown out (expired or damaged)", f"{totals.thrown_out:,}")),
+			ReportRow(("Other items removed", f"{totals.other_out:,}")),
+			ReportRow(("Count corrections (net)", _signed(totals.corrections))),
+			ReportRow(("Net change", _signed(totals.net_change)), highlight=True),
+		),
+	)
+	by_category = Table(
+		"By category",
+		("Category", "Received", "Given out", "Thrown out", "Other out", "Corrections", "In stock at end"),
+		(0.28, 0.12, 0.12, 0.12, 0.11, 0.12, 0.13),
+		(1, 2, 3, 4, 5, 6),
+		tuple(
+			ReportRow((
+				row.name,
+				f"{row.activity.received:,}",
+				f"{row.activity.given_out:,}",
+				f"{row.activity.thrown_out:,}",
+				f"{row.activity.other_out:,}",
+				_signed(row.activity.corrections),
+				f"{row.stock_at_end:,}",
+			))
+			for row in report.categories
+		)
+		or (none,),
+	)
+	top = Table(
+		"Most given out",
+		("Item", "Category", "Given out"),
+		(0.52, 0.34, 0.14),
+		(2,),
+		tuple(ReportRow((item.name, item.category, f"{item.given_out:,}")) for item in report.top_items) or (none,),
+	)
+	tables = [summary, by_category]
+	if report.months is not None:
+		tables.append(
+			Table(
+				"By month",
+				("Month", "Received", "Given out", "Thrown out", "Net change"),
+				(0.32, 0.17, 0.17, 0.17, 0.17),
+				(1, 2, 3, 4),
+				tuple(
+					ReportRow((
+						month.label,
+						f"{month.activity.received:,}",
+						f"{month.activity.given_out:,}",
+						f"{month.activity.thrown_out:,}",
+						_signed(month.activity.net_change),
+					))
+					for month in report.months
+				)
+				or (none,),
+			)
+		)
+	tables.append(top)
+	return tables
 
 
 # --- Excel export -------------------------------------------------------------------------

@@ -26,36 +26,26 @@ from datetime import date, datetime
 from pathlib import Path
 
 from foodbank import inventory as inv
+from foodbank import reports, stats
+from foodbank.reports import needs_attention, status_text
 from foodbank.inventory import InventoryError, StockLevel
 from foodbank.ui.common import GREEN, ORANGE, RED, set_font
-from foodbank import reports
 from foodbank.ui.printing import Document, print_with_preview
-from foodbank.ui.report_documents import MenuDocument, MenuOptionsDialog, StockReportDocument
+from foodbank.ui.report_documents import (
+	MenuDocument,
+	MenuOptionsDialog,
+	PeriodReportDocument,
+	ReportChoice,
+	ReportChoiceDialog,
+	StockReportDocument,
+)
+
 
 log = logging.getLogger(__name__)
 
 MAX_COUNT = 99_999
 LIGHT_ORANGE = "#fff1e0"
-COLUMNS = ["Category", "In stock", "Warn at", "Status"]
-
-
-def needs_attention(level: StockLevel) -> bool:
-	return not level.archived and (level.quantity < 0 or level.is_low)
-
-
-def status_text(level: StockLevel) -> str:
-	if level.archived:
-		return "Archived"
-	if level.quantity < 0:
-		return "Below zero: count it"
-	if level.is_low:
-		return "Running low"
-	return "OK"
-
-
-def _sort_key(level: StockLevel) -> tuple:
-	# Problems first, archived last, alphabetical within each group.
-	return (not needs_attention(level), level.archived, level.name.casefold())
+COLUMNS = ["Category", "In stock", "Warn at", "Status", "Lasts about"]
 
 
 class StockScreen(QWidget):
@@ -116,10 +106,10 @@ class StockScreen(QWidget):
 		self.merge_button.clicked.connect(self.merge)
 		self.archive_button.clicked.connect(self.toggle_archived)
 		self.menu_button = QPushButton("Print customer menu…")
-		self.report_button = QPushButton("Print stock report…")
+		self.report_button = QPushButton("Print report…")
 		self.export_button = QPushButton("Export to Excel…")
 		self.menu_button.clicked.connect(self.print_menu)
-		self.report_button.clicked.connect(self.print_stock_report)
+		self.report_button.clicked.connect(self.print_report)
 		self.export_button.clicked.connect(self.export_excel)
 		self.remote_button = QPushButton("Remote report…")
 		self.remote_button.clicked.connect(self.remote_report_requested)
@@ -175,9 +165,17 @@ class StockScreen(QWidget):
 		if select_category_id is None:
 			select_category_id = self.selected_category_id()
 		levels = inv.list_stock_levels(self.conn, include_archived=self.show_archived_check.isChecked())
-		self.levels = sorted(levels, key=_sort_key)
+		self.days_left = stats.days_left_by_category(self.conn, levels, date.today())
 
-		attention = sum(1 for level in self.levels if needs_attention(level))
+		def sort_key(level: StockLevel) -> tuple:
+			# Problems first, archived last, alphabetical within each group.
+			attention = needs_attention(level, self.days_left[level.category_id])
+			return (not attention, level.archived, level.name.casefold())
+
+		self.levels = sorted(levels, key=sort_key)
+
+		attention = sum(1 for level in self.levels if needs_attention(level, self.days_left[level.category_id]))
+
 		if attention:
 			noun = "category needs" if attention == 1 else "categories need"
 			self.summary_label.setText(f"{attention} {noun} attention")
@@ -195,17 +193,19 @@ class StockScreen(QWidget):
 
 		self.table.setRowCount(len(shown))
 		for row, level in enumerate(shown):
+			days = self.days_left[level.category_id]
 			cells = [
 				level.name,
 				str(level.quantity),
 				str(level.low_stock_threshold) if level.low_stock_threshold else "—",
-				status_text(level),
+				status_text(level, days),
+				stats.describe_days_left(days),
 			]
 			for column, text in enumerate(cells):
 				item = QTableWidgetItem(text)
 				if column in (1, 2):
 					item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-				if needs_attention(level):
+				if needs_attention(level, days):
 					item.setBackground(QColor(LIGHT_ORANGE))
 				if level.archived:
 					item.setForeground(QColor("gray"))
@@ -377,9 +377,20 @@ class StockScreen(QWidget):
 		reports.save_menu_options(self.conn, by_items, show_limited)
 		self._preview(MenuDocument(reports.menu_lines(self.conn, by_items, show_limited), date.today()))
 
-	def print_stock_report(self) -> None:
-		as_of = datetime.now().strftime("%Y-%m-%d %H:%M")
-		self._preview(StockReportDocument(reports.stock_report_tables(self.conn), as_of))
+	def print_report(self) -> None:
+		choice = self._ask_report_choice()
+		if choice is None:
+			return
+		today = date.today()
+		if choice.kind == "stock":
+			as_of = datetime.now().strftime("%Y-%m-%d %H:%M")
+			self._preview(StockReportDocument(reports.stock_report_tables(self.conn, today), as_of))
+			return
+		if choice.kind == "month":
+			report = stats.month_report(self.conn, choice.year, choice.month, today)
+		else:
+			report = stats.year_report(self.conn, choice.year, today)
+		self._preview(PeriodReportDocument(report))
 
 	def export_excel(self) -> None:
 		suggested = Path.home() / "Documents" / f"Food bank stock {date.today().isoformat()}.csv"
@@ -427,6 +438,12 @@ class StockScreen(QWidget):
 		if dialog.exec() != QDialog.DialogCode.Accepted.value:
 			return None
 		return dialog.options()
+	
+	def _ask_report_choice(self) -> ReportChoice | None:
+		dialog = ReportChoiceDialog(date.today(), parent=self)
+		if dialog.exec() != QDialog.DialogCode.Accepted.value:
+			return None
+		return dialog.choice()
 
 	def _ask_save_path(self, suggested: Path) -> Path | None:
 		path, _ = QFileDialog.getSaveFileName(self, "Export stock for Excel", str(suggested), "CSV files (*.csv)")

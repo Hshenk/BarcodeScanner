@@ -129,11 +129,11 @@ def test_stock_report_categories_table(db_conn, stock):
 	categories = reports.stock_report_tables(db_conn)[0]
 	assert categories.title == "Categories"
 	assert [row.cells for row in categories.rows] == [
-		("Beans", "-2", "10", "Below zero: count it"),
-		("Canned corn", "18", "30", "Running low"),
-		("Cereal", "44", "20", "OK"),
-		("Jalapeños", "5", "—", "OK"),
-		("Pasta", "0", "—", "OK"),
+		("Beans", "-2", "10", "Below zero: count it", "—"),  # "—": less than a week of history, so no predictions
+		("Canned corn", "18", "30", "Running low", "—"),
+		("Cereal", "44", "20", "OK", "—"),
+		("Jalapeños", "5", "—", "OK", "—"),
+		("Pasta", "0", "—", "OK", "—"),
 	]
 	assert [row.highlight for row in categories.rows] == [True, True, False, False, False]
 	assert sum(categories.widths) == pytest.approx(1)
@@ -243,3 +243,101 @@ def test_export_starts_with_a_byte_order_mark_for_excel(db_conn, stock, tmp_path
 )
 def test_text_cells_are_protected_from_formulas(text, expected):
 	assert reports._text(text) == expected
+
+
+# --- predictions and period reports (guide 11)
+
+
+def test_runs_out_soon_status_and_attention(db_conn, stock):
+	levels = {level.name: level for level in inv.list_stock_levels(db_conn)}
+	cereal = levels["Cereal"]  # 44 in stock, warns at 20: OK by its warning level
+	assert reports.status_text(cereal, days_left=5.0) == "Runs out within a week"
+	assert reports.needs_attention(cereal, days_left=5.0)
+	assert reports.status_text(cereal, days_left=20.0) == "OK"
+	assert not reports.needs_attention(cereal, days_left=None)
+	# below zero and running low still take priority
+	assert reports.status_text(levels["Beans"], days_left=2.0) == "Below zero: count it"
+	assert reports.status_text(levels["Canned corn"], days_left=2.0) == "Running low"
+
+
+def test_archived_never_needs_attention(db_conn, stock):
+	pasta = inv.find_category_by_name(db_conn, "Pasta")
+	inv.archive_category(db_conn, pasta.id)
+	archived = [l for l in inv.list_stock_levels(db_conn, include_archived=True) if l.name == "Pasta"][0]
+	assert not reports.needs_attention(archived, days_left=1.0)
+	assert reports.status_text(archived, days_left=1.0) == "Archived"
+
+
+def test_stock_report_shows_predictions(db_conn, stock):
+	from datetime import date, timedelta
+
+	# Give Cereal four weeks of history: 44 + 56 given out over 28 days = 2 a day; 44 left lasts 22 days.
+	cereal = inv.find_category_by_name(db_conn, "Cereal")
+	flakes = inv.find_product_by_barcode(db_conn, "FB00001")
+	today = date(2026, 6, 30)
+	added = inv.add_stock(db_conn, flakes.id, count=56)
+	removed = inv.remove_stock(db_conn, flakes.id, count=56)
+	db_conn.execute("UPDATE transactions SET timestamp = ? WHERE id IN (?, ?)", (f"{today - timedelta(days=27)} 10:00:00", added.id, removed.id))
+	db_conn.execute("UPDATE transactions SET timestamp = ? WHERE id NOT IN (?, ?)", (f"{today} 09:00:00", added.id, removed.id))
+
+	categories = reports.stock_report_tables(db_conn, today)[0]
+	assert categories.columns[-1] == "Lasts about"
+	rows = {row.cells[0]: row for row in categories.rows}
+	assert rows["Cereal"].cells[3:] == ("OK", "About 3 weeks")  # 44 / (56 / 28) = 22 days
+	assert rows["Beans"].cells[4] == "Out"  # below zero, and given out recently
+	assert sum(categories.widths) == pytest.approx(1)
+
+
+def make_report(months=None, top=(), categories=None):
+	from foodbank.stats import Activity, CategoryActivity, PeriodReport, TopItem
+
+	return PeriodReport(
+		heading="Monthly report: March 2026",
+		subheading="2026-03-01 to 2026-03-31",
+		totals=Activity(donated=1240, other_in=36, given_out=1102, thrown_out=31, other_out=8, corrections=-6),
+		categories=categories if categories is not None else [CategoryActivity("Canned corn", Activity(donated=240, given_out=198, thrown_out=4, corrections=-2), 56)],
+		months=months,
+		top_items=[TopItem(*t) for t in top],
+	)
+
+
+def test_period_report_tables_for_a_month():
+	tables = reports.period_report_tables(make_report(top=[("Corn 15oz", "Canned corn", 150)]))
+	assert [t.title for t in tables] == ["Summary", "By category", "Most given out"]
+	summary = {row.cells[0]: row.cells[1] for row in tables[0].rows}
+	assert summary == {
+		"Donations received": "1,240",
+		"Other items received": "36",
+		"Given out": "1,102",
+		"Thrown out (expired or damaged)": "31",
+		"Other items removed": "8",
+		"Count corrections (net)": "-6",
+		"Net change": "+129",
+	}
+	assert tables[0].rows[-1].highlight
+	assert tables[1].rows[0].cells == ("Canned corn", "240", "198", "4", "0", "-2", "56")
+	assert tables[2].rows[0].cells == ("Corn 15oz", "Canned corn", "150")
+	for table in tables:
+		assert sum(table.widths) == pytest.approx(1)
+		assert all(len(row.cells) in (1, len(table.columns)) for row in table.rows)
+
+
+def test_period_report_tables_for_a_year_add_months_before_top_items():
+	from foodbank.stats import Activity, MonthActivity
+
+	months = [MonthActivity("January", Activity(donated=100)), MonthActivity("February", Activity(given_out=54, corrections=0))]
+	tables = reports.period_report_tables(make_report(months=months))
+	assert [t.title for t in tables] == ["Summary", "By category", "By month", "Most given out"]
+	assert [row.cells for row in tables[2].rows] == [("January", "100", "0", "0", "+100"), ("February", "0", "54", "0", "-54")]
+
+
+def test_empty_period_tables_say_none():
+	tables = reports.period_report_tables(make_report(categories=[], top=()))
+	assert [row.cells for row in tables[1].rows] == [("None",)]
+	assert [row.cells for row in tables[2].rows] == [("None",)]
+
+
+def test_zero_corrections_show_without_a_sign():
+	assert reports._signed(0) == "0"
+	assert reports._signed(5) == "+5"
+	assert reports._signed(-1234) == "-1,234"

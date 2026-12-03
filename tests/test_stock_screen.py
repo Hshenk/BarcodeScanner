@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt
 from foodbank import db, reports
 from foodbank import inventory as inv
 from foodbank.inventory import Reason
+from foodbank.ui.report_documents import ReportChoice
 from foodbank.ui.stock_screen import LIGHT_ORANGE, StockScreen
 
 CORN_BARCODE = "036000291452"
@@ -76,10 +77,10 @@ def answer(monkeypatch, screen, **answers):
 
 def test_problems_first_then_alphabetical(screen):
 	assert rows(screen) == [
-		["Beans", "-3", "—", "Below zero: count it"],
-		["Canned corn", "8", "30", "Running low"],
-		["Cereal", "44", "20", "OK"],
-		["Pasta", "120", "—", "OK"],
+		["Beans", "-3", "—", "Below zero: count it", "—"],  # last column: no predictions without a week of history
+		["Canned corn", "8", "30", "Running low", "—"],
+		["Cereal", "44", "20", "OK", "—"],
+		["Pasta", "120", "—", "OK", "—"],
 	]
 
 
@@ -378,11 +379,13 @@ def test_cancelled_menu_prints_and_saves_nothing(screen, db_conn, previews, monk
 	assert db.get_setting(db_conn, reports.MENU_STYLE_KEY) is None
 
 
-def test_print_stock_report(screen, previews):
+def test_print_stock_report(screen, previews, monkeypatch):
+	monkeypatch.setattr(screen, "_ask_report_choice", lambda: ReportChoice("stock", 0, 0))
 	screen.report_button.click()
 	document = previews[0]
 	assert [table.title for table in document.tables] == ["Categories", "Items"]
-	assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", document.as_of)
+	assert document.title == "Stock report"
+	assert re.fullmatch(r"As of \d{4}-\d{2}-\d{2} \d{2}:\d{2}", document.subheading)
 	assert [row.cells[0] for row in document.tables[0].rows] == ["Beans", "Canned corn", "Cereal", "Pasta"]
 
 
@@ -437,3 +440,59 @@ def test_remote_report_button_asks_the_main_window(screen):
 	assert screen.remote_button.isEnabled()
 	screen.remote_button.click()
 	assert requests == [True]
+
+
+# --- predictions and the report choice (guide 11)
+
+
+def test_report_button_says_print_report(screen):
+	assert screen.report_button.text() == "Print report…"
+
+
+def test_cancelled_report_choice_prints_nothing(screen, previews, monkeypatch):
+	monkeypatch.setattr(screen, "_ask_report_choice", lambda: None)
+	screen.print_report()
+	assert previews == []
+
+
+@pytest.mark.parametrize("kind, heading", [("month", "Monthly report: March 2026"), ("year", "Yearly report: 2026")])
+def test_period_reports(screen, previews, monkeypatch, kind, heading):
+	monkeypatch.setattr(screen, "_ask_report_choice", lambda: ReportChoice(kind, 2026, 3))
+	screen.print_report()
+	document = previews[0]
+	assert document.title.startswith(heading)
+	titles = [table.title for table in document.tables]
+	assert titles[:2] == ["Summary", "By category"]
+	assert ("By month" in titles) == (kind == "year")
+
+
+def give_history(db_conn, stock, days_back, removed_per_day):
+	"""Spread daily removals from Pasta (which has no warning level) over the last `days_back` days."""
+	from datetime import datetime, timedelta
+
+	spaghetti = inv.register_product(db_conn, "FB00009", "Spaghetti", "Pasta")
+	for days_ago in range(days_back):
+		t = inv.remove_stock(db_conn, spaghetti.id, count=removed_per_day)
+		stamp = (datetime.now() - timedelta(days=days_ago)).strftime("%Y-%m-%d %H:%M:%S")
+		db_conn.execute("UPDATE transactions SET timestamp = ? WHERE id = ?", (stamp, t.id))
+	inv.adjust_to_count(db_conn, stock["Pasta"].id, 12)  # leaves 12 on the shelf
+
+
+def test_predictions_column_and_early_warning(qapp, db_conn, stock):
+	give_history(db_conn, stock, days_back=28, removed_per_day=3)  # 3 a day; 12 left -> 4 days
+	screen = StockScreen(db_conn)
+	row = [r for r in rows(screen) if r[0] == "Pasta"][0]
+	assert row[3:] == ["Runs out within a week", "About 4 days"]
+	assert [r[0] for r in rows(screen)][:3] == ["Beans", "Canned corn", "Pasta"]  # problems first
+	assert screen.summary_label.text() == "3 categories need attention"
+	index = [r[0] for r in rows(screen)].index("Pasta")
+	assert screen.table.item(index, 0).background().color().name() == LIGHT_ORANGE
+
+
+def test_attention_signal_counts_predictions(qapp, db_conn, stock):
+	give_history(db_conn, stock, days_back=28, removed_per_day=3)
+	screen = StockScreen(db_conn)
+	counts = []
+	screen.attention_count_changed.connect(counts.append)
+	screen.refresh()
+	assert counts == [3]

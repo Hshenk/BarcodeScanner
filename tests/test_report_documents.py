@@ -160,3 +160,58 @@ def test_menu_options_dialog_changes(qapp):
 	assert not dialog.categories_radio.isChecked()  # radio buttons are exclusive
 	assert not dialog.preview_button.autoDefault()
 	dialog.deleteLater()
+
+
+# --- table documents, period reports, report choice (guide 11)
+
+
+def test_stock_report_document_is_a_tables_document(qapp):
+	document = StockReportDocument([make_table("Categories", 2)], "2026-12-03 10:00")
+	assert isinstance(document, rd.TablesDocument)
+	assert document.title == "Stock report"
+	page = RecordingPage()
+	document.paint_page(page, 0)
+	assert page.strings()[:2] == ["Stock report", "As of 2026-12-03 10:00"]
+
+
+def test_period_report_document(qapp):
+	from foodbank.stats import Activity, PeriodReport
+
+	report = PeriodReport("Yearly report: 2026 (so far)", "2026-01-01 to 2026-12-31", Activity(donated=5), [], [], [])
+	document = rd.PeriodReportDocument(report)
+	assert document.title == "Yearly report: 2026 (so far)"
+	page = RecordingPage()
+	document.paint_page(page, 0)
+	strings = page.strings()
+	assert strings[:2] == ["Yearly report: 2026 (so far)", "2026-01-01 to 2026-12-31"]
+	assert "Summary" in strings and "By month" in strings and "Most given out" in strings
+
+
+@pytest.mark.parametrize(
+	"today, month_index, month_year",
+	[(date(2026, 12, 3), 10, 2026), (date(2027, 1, 15), 11, 2026)],  # defaults to last month, even across New Year
+)
+def test_report_choice_dialog_defaults(qapp, today, month_index, month_year):
+	dialog = rd.ReportChoiceDialog(today)
+	assert dialog.choice() == rd.ReportChoice("stock", 0, 0)
+	assert dialog.month_box.currentIndex() == month_index
+	assert dialog.month_year_box.value() == month_year
+	assert dialog.year_box.value() == today.year
+	assert dialog.year_box.maximum() == today.year
+	assert not dialog.month_box.isEnabled() and not dialog.year_box.isEnabled()
+	dialog.deleteLater()
+
+
+def test_report_choice_dialog_choices(qapp):
+	dialog = rd.ReportChoiceDialog(date(2026, 12, 3))
+	dialog.month_radio.setChecked(True)
+	assert dialog.month_box.isEnabled() and dialog.month_year_box.isEnabled()
+	assert not dialog.year_box.isEnabled()
+	dialog.month_box.setCurrentIndex(2)
+	assert dialog.choice() == rd.ReportChoice("month", 2026, 3)
+	dialog.year_radio.setChecked(True)
+	dialog.year_box.setValue(2025)
+	assert dialog.choice() == rd.ReportChoice("year", 2025, 1)
+	assert not dialog.month_box.isEnabled()
+	assert not dialog.preview_button.autoDefault()
+	dialog.deleteLater()
