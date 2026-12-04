@@ -41,3 +41,10 @@ def logs_dir() -> Path:
 	path = data_dir() / "logs"
 	path.mkdir(exist_ok=True)
 	return path
+
+def lock_path() -> Path:
+	return data_dir() / "inventory.lock"
+
+def resource_path(name: str) -> Path:
+	"""A file shipped with the program, such as the icon. These live inside the program, not in the data folder."""
+	return Path(__file__).resolve().parent / "resources" / name

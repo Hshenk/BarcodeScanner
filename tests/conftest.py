@@ -1,3 +1,4 @@
+import gc
 import os
 
 # Draw Qt windows in memory instead of on screen while testing. This must be set
@@ -29,7 +30,17 @@ def db_conn(data_dir):
 @pytest.fixture(scope="session")
 def qapp():
 	"""The single QApplication that every Qt test needs (Qt allows only one per process)."""
+	from PySide6.QtCore import QEvent
 	from PySide6.QtWidgets import QApplication
 
 	app = QApplication.instance() or QApplication([])
 	yield app
+	# Delete every window the tests left behind while Qt is still fully running.
+	# Leaving them for Python's own shutdown can crash the process after the tests
+	# have passed, which makes pytest's exit code unreliable (build.py relies on it).
+	app.closeAllWindows()
+	for widget in app.topLevelWidgets():
+		widget.deleteLater()
+	app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+	app.processEvents()
+	gc.collect()

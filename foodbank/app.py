@@ -4,7 +4,8 @@ import logging
 import sqlite3
 import sys
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QLockFile, Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from foodbank import APP_NAME, __version__, backup, db, paths
@@ -17,6 +18,13 @@ log = logging.getLogger(__name__)
 
 BASE_FONT_POINT_SIZE = 12
 
+def claim_single_instance(path) -> QLockFile | None:
+	"""Lock the data folder for this copy of the program. None means another copy already has it."""
+	lock = QLockFile(str(path))
+	lock.setStaleLockTime(0)  # the lock is held for hours, so never treat it as stale just because it's old
+	return lock if lock.tryLock(100) else None
+
+
 def main() -> int:
 	setup_logging()
 	log.info("Starting %s %s (data folder: %s)", APP_NAME, __version__, paths.data_dir())
@@ -25,6 +33,7 @@ def main() -> int:
 	install_crash_dialog()
 	app.setApplicationName(APP_NAME)
 	app.setApplicationVersion(__version__)
+	app.setWindowIcon(QIcon(str(paths.resource_path("icon.ico"))))
 
 	app.setStyle("Fusion")
 	if hasattr(app.styleHints(), "setColorScheme"):
@@ -33,6 +42,17 @@ def main() -> int:
 	font = app.font()
 	font.setPointSize(BASE_FONT_POINT_SIZE)
 	app.setFont(font)
+
+	lock = claim_single_instance(paths.lock_path())
+	if lock is None:
+		log.info("Another copy is already running")
+		QMessageBox.information(
+			None,
+			APP_NAME,
+			f"{APP_NAME} is already open.\n\nLook for it on the taskbar at the bottom of the screen.",
+		)
+		return 0
+
 
 	try:
 		backup.backup_before_upgrade(paths.db_path(), paths.backups_dir())
@@ -59,5 +79,7 @@ def main() -> int:
 
 	exit_code = app.exec()
 	conn.close()
+	lock.unlock()
+
 	log.info("Exiting with code %s", exit_code)
 	return exit_code
