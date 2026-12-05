@@ -11,9 +11,8 @@ __pycache__/
 # Runtime data: database, logs, backups (never commit real food bank data)
 data/
 
-# PyInstaller output (guide 10)
+# PyInstaller output
 build/
-dist/
 
 # Sync data
 sync/
