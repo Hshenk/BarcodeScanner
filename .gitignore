@@ -13,6 +13,7 @@ data/
 
 # PyInstaller output
 build/
+dist/
 
 # Sync data
 sync/
